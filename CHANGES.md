@@ -15,6 +15,7 @@ sizes. Background and references: `docs/design.rst`.
 - `--split-time` solves independent time points one after the other (ADMM and PDHG), so only one is in memory.
 - GPU (build option `RL_CUDA`, option `--gpu`): a CUDA SENSE + NUFFT operator, the same operator as the CPU's; the ADMM
   x-update uses its normal operator; `--pdhg --gpu` runs the whole PDHG iteration on the GPU for every regularizer.
+  1-channel data also run on the GPU (the NUFFT with one map of ones, as the CPU's 1-channel operator; no SENSE).
 - PDHG: step sizes from the estimated eigenvalue of the encoding operator and the regularizers' norm bounds (`riesling
   eig` is no longer needed); `--pdhg-weighted` (ADMM's objective); `--pdhg-ratio` and `--pdhg-auto-ratio` for the
   primal/dual step ratio; per-term step sizes `--pdhg-term-steps` and a residual stopping test `--pdhg-check` (GPU).

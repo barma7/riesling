@@ -62,6 +62,30 @@ auto Decant(
   }
   return nullptr;
 }
+
+// The SENSE-NUFFT operator on the GPU (one slab) for nTime time points: A, Aᴴ M A in one device pass (N), and G
+void GPUOperators(GridOpts<3> const          &gridOpts,
+                  Trajectory const           &traj,
+                  Cx5 const                  &maps,
+                  Basis::CPtr                 b,
+                  TOps::TOp<5, 5>::Ptr const &M,
+                  Index const                 nTime,
+                  TOps::TOp<5, 5>::Ptr       &A,
+                  TOps::TOp<5, 5>::Ptr       &N,
+                  std::shared_ptr<TOps::SENSENUFFTGPU> &G)
+{
+  auto NS = TOps::MakeSENSENUFFTGPU(gridOpts, traj, maps, b, TOps::KSpaceWeights(M));
+  auto NN = NS->normal();
+  G = NS;
+  if (nTime > 1) {
+    A = TOps::MakeLoop<4, 4>(TOps::MakeReshapeOutput(NS, AddBack(NS->oshape, 1)), nTime);
+    N = TOps::MakeLoop<4, 4>(NN, nTime);
+  } else {
+    auto NS2 = TOps::MakeReshapeOutput(NS, AddBack(NS->oshape, 1, 1));
+    A = TOps::MakeReshapeInput(NS2, AddBack(NS2->ishape, 1));
+    N = TOps::MakeReshapeOutput(TOps::MakeReshapeInput(NN, AddBack(NN->ishape, 1)), AddBack(NN->oshape, 1));
+  }
+}
 } // namespace
 
 template <int ND> Recon<ND>::Recon(ReconOpts const       &rOpts,
@@ -75,9 +99,21 @@ template <int ND> Recon<ND>::Recon(ReconOpts const       &rOpts,
   Index const nChan = noncart.dimension(0);
   Index const nSlab = noncart.dimension(3);
   Index const nTime = noncart.dimension(4);
-  if (rOpts.gpu && (ND != 3 || nChan == 1 || nSlab > 1 || rOpts.decant || rOpts.lowmem)) {
-    throw Log::Failure("Recon",
-                       "--gpu is only implemented for 3D multi-channel recons with one slab, without --decant/--lowmem");
+  if (rOpts.gpu && (ND != 3 || nSlab > 1 || rOpts.decant || rOpts.lowmem)) {
+    throw Log::Failure("Recon", "--gpu is only implemented for 3D recons with one slab, without --decant/--lowmem");
+  }
+  if constexpr (ND == 3) {
+    if (rOpts.gpu && nChan == 1) {
+      /* One channel on the GPU: the SENSE-NUFFT operator with one map of ones, i.e. the plain NUFFT, the same operator
+       * as Single() on the CPU (to rounding). No SENSE options are used, as on the CPU, and the k-space weights are
+       * those of Single(). The image keeps the phase of the data. */
+      Log::Print("Recon", "1 channel: GPU operator with a map of ones (no SENSE)");
+      M = MakeKSpacePrecon(pOpts, gridOpts, traj, b, 1, Sz2{nSlab, nTime});
+      Cx5 maps(AddBack(traj.matrixForFOV(gridOpts.fov), 1, 1));
+      maps.setConstant(Cx(1.f));
+      GPUOperators(gridOpts, traj, maps, b, M, nTime, A, N, G);
+      return;
+    }
   }
   if (nChan == 1) {
     A = Single(gridOpts, traj, nSlab, nTime, b);
@@ -116,17 +152,7 @@ template <int ND> Recon<ND>::Recon(ReconOpts const       &rOpts,
           Cx5 const maps = SENSE::KernelsToMaps<ND>(skern, traj.matrixForFOV(gridOpts.fov), gridOpts.osamp);
           M = MakeKSpacePrecon(pOpts, gridOpts, traj, b, maps, Sz2{nSlab, nTime});
           if (rOpts.gpu) { // Same operator on the GPU, and Aᴴ M A in one device pass
-            auto NS = TOps::MakeSENSENUFFTGPU(gridOpts, traj, maps, b, TOps::KSpaceWeights(M));
-            auto NN = NS->normal();
-            G = NS;
-            if (nTime > 1) {
-              A = TOps::MakeLoop<4, 4>(TOps::MakeReshapeOutput(NS, AddBack(NS->oshape, 1)), nTime);
-              N = TOps::MakeLoop<4, 4>(NN, nTime);
-            } else {
-              auto NS2 = TOps::MakeReshapeOutput(NS, AddBack(NS->oshape, 1, 1));
-              A = TOps::MakeReshapeInput(NS2, AddBack(NS2->ishape, 1));
-              N = TOps::MakeReshapeOutput(TOps::MakeReshapeInput(NN, AddBack(NN->ishape, 1)), AddBack(NN->oshape, 1));
-            }
+            GPUOperators(gridOpts, traj, maps, b, M, nTime, A, N, G);
             return;
           }
           auto NS = TOps::MakeSENSENUFFT(gridOpts, traj, maps, b);

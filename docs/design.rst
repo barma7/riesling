@@ -140,7 +140,7 @@ The two Laplacians of ``--tv2`` apply their stencil at interior points only, but
 GPU
 ---
 
-The GPU code is an optional build (``-DRL_CUDA=ON``, see the README). It is used with ``--gpu`` by the recon commands, for 3D single-slab recons without ``--lowmem`` or ``--decant``.
+The GPU code is an optional build (``-DRL_CUDA=ON``, see the README). It is used with ``--gpu`` by the recon commands, for 3D single-slab recons without ``--lowmem`` or ``--decant``. 1-channel data use the same operator with one map of ones, which is the CPU's 1-channel operator (the NUFFT without SENSE).
 
 **SENSE + NUFFT on the device.** There was no usable GPU path before; the experimental ``gewurz`` tool uses an explicit DFT, far too slow for 3D data. ``rl/gpu/snufft.cu`` implements the fused operator and reproduces the CPU's to rounding:
 
@@ -218,7 +218,7 @@ The tests are in ``cxx/test`` (``riesling-tests``; the GPU tests are tagged ``[g
 - ``op/grad-adjoint.cpp``: dot tests of every regularizer transform (gradient, divergence, symmetrized gradient, time gradient, both Laplacians, the TGV terms as the recon builds them), their norm bounds, and the Lanczos estimate.
 - ``op/grad-fused.cpp``, the L2 prox and gridding tests: the fused kernels against the generic code.
 - ``op/sense-nufft.cpp``: the fused SENSE + NUFFT against the composition of the two operators.
-- ``op/sense-nufft-gpu.cpp``: the GPU operator against the CPU's (forward, adjoint, normal operator, the device interface and the data-term dual steps).
+- ``op/sense-nufft-gpu.cpp``: the GPU operator against the CPU's (forward, adjoint, normal operator, the device interface and the data-term dual steps), and the 1-channel ``--gpu`` recon operator against the CPU's 1-channel one.
 - ``op/pdhg-gpu.cpp``: every GPU transform × proximal operator dual step and every adjoint against the CPU's, plus LLR and wavelets.
 
 Known limitations

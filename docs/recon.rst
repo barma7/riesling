@@ -37,7 +37,7 @@ The main reconstruction tool you should use is `recon-rlsq`_. This solves the re
 
 * ``--gpu``
 
-    Run the SENSE + NUFFT operator on a CUDA GPU. Requires a build with ``-DRL_CUDA=ON`` (see the README). Only for 3D single-slab reconstructions, and not with ``--lowmem`` or ``--decant``. The GPU operator is the same operator as the CPU's to floating-point rounding (same kernel, apodization and scaling), so results do not change. ``recon-rlsq`` then uses it in the ADMM x-update, or, with ``--pdhg``, runs the whole PDHG iteration on the GPU. See :doc:`design`.
+    Run the SENSE + NUFFT operator on a CUDA GPU. Requires a build with ``-DRL_CUDA=ON`` (see the README). Only for 3D single-slab reconstructions, and not with ``--lowmem`` or ``--decant``. With 1-channel data no SENSE maps are used, as on the CPU: the GPU operator is the plain NUFFT (one map of ones), the SENSE options are ignored, and the image keeps the phase of the data. The GPU operator is the same operator as the CPU's to floating-point rounding (same kernel, apodization and scaling), so results do not change. ``recon-rlsq`` then uses it in the ADMM x-update, or, with ``--pdhg``, runs the whole PDHG iteration on the GPU. See :doc:`design`.
 
 * ``--precon=none/single/multi/file``
 

@@ -1,6 +1,7 @@
 #include "rl/basis/basis.hpp"
 #include "rl/gpu/snufft.hpp"
 #include "rl/log/log.hpp"
+#include "rl/op/recon.hpp"
 #include "rl/op/sense-nufft-gpu.hpp"
 #include "rl/op/sense-nufft.hpp"
 #include "rl/op/tensorscale.hpp"
@@ -109,6 +110,49 @@ TEST_CASE("SENSENUFFTGPU", "[op][gpu]")
   CHECK(RelDiff(yg2, yc) == Approx(0).margin(tol));
   Cx4 const ng2 = N->forward(x, s);
   CHECK(RelDiff(ng2, nc) == Approx(0).margin(tol));
+}
+
+/*
+ * One channel with --gpu: the GPU operator with a map of ones against the CPU's 1-channel operator (NUFFT, no SENSE), with
+ * the same generated k-space weights: A, Aᴴ, and Aᴴ M A, with and without a basis, one and two time points.
+ */
+TEST_CASE("Recon-GPU-1channel", "[op][gpu]")
+{
+  bool const  useBasis = GENERATE(true, false);
+  Index const nTime = GENERATE(1, 2);
+  Index const nS = 16, nT = 8, nB = useBasis ? 3 : 1;
+  INFO("basis " << useBasis << " nTime " << nTime);
+  Sz3 const matrix{12, 10, 8};
+  Re3       points(3, nS, nT);
+  points.setRandom();
+  for (Index id = 0; id < 3; id++) {
+    points.chip<0>(id) = points.chip<0>(id) * (0.45f * matrix[id]);
+  }
+  TrajectoryN<3> const traj(points, matrix);
+  Basis                basis(nB, 1, nT);
+  basis.B.setRandom();
+  GridOpts<3> const     gopts{.osamp = 1.3f};
+  PreconOpts const      popts{.type = "single"};
+  SENSE::Opts<3> const  sopts{.type = "auto"}; // Not used with one channel
+  Cx5 const             noncart(1, nS, nT, 1, nTime);
+  Basis::CPtr const     b = useBasis ? &basis : nullptr;
+  Recon<3> const cpu(ReconOpts{.decant = false, .lowmem = false, .gpu = false}, popts, gopts, sopts, traj, b, noncart);
+  Recon<3> const gpu(ReconOpts{.decant = false, .lowmem = false, .gpu = true}, popts, gopts, sopts, traj, b, noncart);
+  REQUIRE(gpu.G);
+  REQUIRE(gpu.N);
+  REQUIRE(gpu.A->ishape == cpu.A->ishape);
+  REQUIRE(gpu.A->oshape == cpu.A->oshape);
+  REQUIRE(gpu.M->ishape == cpu.M->ishape);
+
+  Cx5 x(cpu.A->ishape);
+  Cx5 y(cpu.A->oshape);
+  x.setRandom();
+  y.setRandom();
+  float const tol = 2.e-5f;
+  CHECK(RelDiff(Cx5(gpu.A->forward(x)), Cx5(cpu.A->forward(x))) == Approx(0).margin(tol));
+  CHECK(RelDiff(Cx5(gpu.A->adjoint(y)), Cx5(cpu.A->adjoint(y))) == Approx(0).margin(tol));
+  Cx5 const nc = cpu.A->adjoint(cpu.M->forward(cpu.A->forward(x)));
+  CHECK(RelDiff(Cx5(gpu.N->forward(x)), nc) == Approx(0).margin(tol));
 }
 
 TEST_CASE("KSpaceWeights", "[op][gpu]")
