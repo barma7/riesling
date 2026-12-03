@@ -19,6 +19,9 @@ sizes. Background and references: `docs/design.rst`.
 - PDHG: step sizes from the estimated eigenvalue of the encoding operator and the regularizers' norm bounds (`riesling
   eig` is no longer needed); `--pdhg-weighted` (ADMM's objective); `--pdhg-ratio` and `--pdhg-auto-ratio` for the
   primal/dual step ratio; per-term step sizes `--pdhg-term-steps` and a residual stopping test `--pdhg-check` (GPU).
+- Guided TGV: `--tgv-guide=file.h5` (with `--tgv --pdhg --gpu`) reads a per-voxel direction field ξ and penalises
+  `D (∇x - v)`, `D = I - ξ ξᵀ`, in TGV's first term, so edges of a guide image along ξ are not smoothed. Without the
+  option nothing changes. File format and limits: `docs/recon.rst`.
 - Fixes that change results: exact adjoints of the divergence, TGV's symmetrized gradient and the Laplacians (the TGV
   objective changes, λ may need re-tuning); TGV can be combined with other regularizers (they were ignored); `--l1` with
   `--iso` normed the wrong dimensions.

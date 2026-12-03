@@ -3,6 +3,7 @@
 #include "snufft.hpp"
 
 #include <functional>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -25,7 +26,8 @@ enum class Transform : int
   GradT,    // Difference along the time dimension (TOps::Grad<5, 1> on dimension 4, G = 1)
   TGV1,     // ∇x - v (G = 3)
   TGV2,     // Symmetrized gradient of v (TOps::GradVec<6, 3>, G = 6)
-  Lap       // Isotropic 27-point Laplacian at the interior points (TOps::IsoΔ3D<5>, G = 1; --tv2)
+  Lap,      // Isotropic 27-point Laplacian at the interior points (TOps::IsoΔ3D<5>, G = 1; --tv2)
+  TGV1G     // D (∇x - v), D = I - ξ ξᵀ per voxel with the guide field ξ (PDHGSetup::guide): guided TGV (G = 3)
 };
 
 enum class ProxKind : int
@@ -66,6 +68,13 @@ struct PDHGSetup
   bool              termSteps = false; // Per-term steps (Pock & Chambolle 2011, block form) instead of σ, τ for all
   int64_t           checkEvery = 0; // > 0: primal and dual residuals every so many iterations, stop when both < tol
   bool              autoRatio = false; // Start ratio from the data, then adapt to (|x|/|y|)² at 50, 100, ... (RunPDHG)
+  /* Guide field ξ of Transform::TGV1G terms (host): 3 nx ny nz reals, component d of voxel (i, j, k) at
+   * i + nx (j + ny k) + nx ny nz d, |ξ| <= 1 per voxel (the caller checks). The same field for every basis image and time
+   * point. The term penalises D (∇x - v) with D = I - ξ ξᵀ: the part of ∇x - v along ξ is penalised (1 - |ξ|²) times as
+   * much, not at all for |ξ| = 1 (directional TV of Ehrhardt & Betcke 2016, on TGV's first term). Component d multiplies
+   * the forward difference x[n + e_d] - x[n] of Transform::Grad. |D| <= 1, so the norm bounds of TGV1 hold.
+   */
+  std::shared_ptr<std::vector<float> const> guide;
 };
 
 struct PDHGStatus
@@ -105,10 +114,10 @@ void RunPDHG(SNUFFT const                                        &A,
  * TermDual: y = conj prox_σ(y + σ T xh) for L1, L1I and L2 terms; LLRDual: the same for LLR terms (identity transform),
  * both optionally adding |(y_old - y_new) / σ + T (xh - x)|² (the dual residual) to *res (device);
  * written to z (the patches overlap neighbouring windows, so not in place). TermAdjoint: X += Tᴴ y scaled by ax on the
- * x part and by av on the v part (TGV).
+ * x part and by av on the v part (TGV). xi: the guide field on the device (layout of PDHGSetup::guide), for TGV1G terms.
  */
 void TermDual(Term const &t, PDHGSetup const &s, Cxf const *xh, Cxf *y, float sigma, Cxf const *x = nullptr,
-              double *res = nullptr);
+              double *res = nullptr, float const *xi = nullptr);
 void LLRDual(Term const &t, PDHGSetup const &s, Cxf const *xh, Cxf const *y, Cxf *z, float sigma, int const shift[3],
              Cxf const *x = nullptr, double *res = nullptr);
 // Wavelets: y = Wᴴ clip_λ(W (y + σ xh)) in place; with res, yold must hold a copy of y from before (the residual)
@@ -116,6 +125,6 @@ void WaveletDual(Term const &t, PDHGSetup const &s, Cxf const *xh, Cxf *y, float
                  Cxf const *yold = nullptr, double *res = nullptr);
 // The transform itself (tests): forward or adjoint (inverse) in place
 void WaveletTransform(Term const &t, PDHGSetup const &s, Cxf *y, bool adjoint);
-void TermAdjoint(Term const &t, PDHGSetup const &s, Cxf const *y, Cxf *X, float ax, float av);
+void TermAdjoint(Term const &t, PDHGSetup const &s, Cxf const *y, Cxf *X, float ax, float av, float const *xi = nullptr);
 
 } // namespace rl::gpu

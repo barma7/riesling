@@ -1,6 +1,7 @@
 #include "regularizers.hpp"
 
 #include "rl/algo/eig.hpp"
+#include "rl/io/hd5.hpp"
 #include "rl/log/log.hpp"
 #include "rl/op/fft.hpp"
 #include "rl/op/grad.hpp"
@@ -20,6 +21,10 @@ RegOpts::RegOpts(args::Subparser &parser)
   , tv(parser, "TV", "Total Variation", {"tv"})
   , tv2(parser, "TV", "TV + Laplacian", {"tv2"})
   , tgv(parser, "TGV", "Total Generalized Variation", {"tgv"})
+  , tgvGuide(parser, "FILE",
+             "Guided TGV (--pdhg --gpu only): field ξ, |ξ| <= 1, dataset 'guide' (i,j,k,3) on the output image grid; "
+             "the gradient along ξ is penalised (1 - |ξ|²) times as much. Component d multiplies x[n + e_d] - x[n]",
+             {"tgv-guide"})
   , tvt(parser, "TVT", "Total Variation along time dimension", {"tvt"})
 
   , llr(parser, "L", "LLR regularization", {"llr"})
@@ -40,6 +45,8 @@ auto Regularizers(RegOpts &opts, TOps::TOp<5, 5>::Ptr const &recon) -> Regulariz
   Index const              nx = Product(shape);
   std::vector<Regularizer> regs;
   Ops::Op::Ptr             ext; // With TGV the unknowns are [x; v]: reads x out of them
+
+  if (opts.tgvGuide) { throw Log::Failure("Regs", "--tgv-guide is implemented for the GPU PDHG only (--pdhg --gpu)"); }
 
   if (opts.tgv) {
     auto grad_x = TOps::Grad<5, 3>::Make(shape, Sz3{0, 1, 2});
@@ -197,6 +204,7 @@ auto GPURegularizers(RegOpts &opts, Sz5 const shape) -> GPURegularizers_t
   GPURegularizers_t r;
   using gpu::ProxKind;
   using gpu::Transform;
+  if (opts.tgvGuide && !opts.tgv) { throw Log::Failure("Regs", "--tgv-guide needs --tgv"); }
   if (opts.tgv) {
     r.tgv = true;
     unsigned const mask = opts.iso ? IsoMask(opts.iso.Get(), "bg") : 0u;
@@ -204,9 +212,10 @@ auto GPURegularizers(RegOpts &opts, Sz5 const shape) -> GPURegularizers_t
       throw Log::Failure("Regs", "Isotropic dims must be b, g, or bg");
     }
     ProxKind const P = opts.iso ? ProxKind::L2 : ProxKind::L1;
-    // Block norms: ∇ (1) and -I (1) for ∇x - v, the symmetrized gradient (√0.25) for ε(v)
+    // Block norms: ∇ (1) and -I (1) for ∇x - v, the symmetrized gradient (√0.25) for ε(v). With a guide the first term
+    // is D (∇x - v), D = I - ξ ξᵀ with |D| <= 1: the same bounds hold
     r.terms.push_back(
-      {.T = Transform::TGV1, .P = P, .lambda = opts.tgv.Get(), .normMask = mask, .norm2 = 2.f, .normX = 1.f, .normV = 1.f});
+      {.T = opts.tgvGuide ? Transform::TGV1G : Transform::TGV1, .P = P, .lambda = opts.tgv.Get(), .normMask = mask, .norm2 = 2.f, .normX = 1.f, .normV = 1.f});
     r.terms.push_back(
       {.T = Transform::TGV2, .P = P, .lambda = opts.tgv.Get(), .normMask = mask, .norm2 = 0.25f, .normX = 0.f, .normV = 0.5f});
   }
@@ -269,6 +278,57 @@ auto GPURegularizers(RegOpts &opts, Sz5 const shape) -> GPURegularizers_t
   if (opts.l1i) { r.terms.push_back({.T = Transform::Identity, .P = ProxKind::L1I, .lambda = opts.l1i.Get(), .norm2 = 1.f}); }
   if (r.terms.empty()) { throw Log::Failure("Reg", "Must specify at least one regularizer"); }
   return r;
+}
+
+auto LoadTGVGuide(std::string const &fname, Sz3 const crop, Sz3 const solver) -> std::shared_ptr<std::vector<float> const>
+{
+  HD5::Reader       reader(fname);
+  std::string const name = "guide";
+  if (!reader.exists(name)) { throw Log::Failure("Guide", "{} has no dataset '{}'", fname, name); }
+  auto const dims = reader.dimensions(name);
+  if (dims.size() != 4 || dims[0] != crop[0] || dims[1] != crop[1] || dims[2] != crop[2] || dims[3] != 3) {
+    throw Log::Failure("Guide", "Guide field has shape {} (i,j,k,g), expected {} x 3: the grid of the written image",
+                       dims, crop);
+  }
+  for (int d = 0; d < 3; d++) {
+    if (crop[d] > solver[d]) { throw Log::Failure("Guide", "Guide field {} larger than the solver grid {}", crop, solver); }
+  }
+  Index const        nC = crop[0] * crop[1] * crop[2], nS = solver[0] * solver[1] * solver[2];
+  std::vector<float> in(3 * nC);
+  reader.readTo(in.data(), name);
+  // |ξ| <= 1 per voxel. Unit vectors computed in single precision can exceed 1 by rounding: those are rescaled
+  float const tolerance = 1.001f;
+  float       maxN = 0.f;
+  Index       nHalf = 0, nScaled = 0;
+  for (Index v = 0; v < nC; v++) {
+    float const n = std::sqrt(in[v] * in[v] + in[nC + v] * in[nC + v] + in[2 * nC + v] * in[2 * nC + v]);
+    if (!std::isfinite(n)) { throw Log::Failure("Guide", "Guide field has a value that is not finite"); }
+    if (n > tolerance) { throw Log::Failure("Guide", "Guide field has |ξ| = {} > 1", n); }
+    if (n > 1.f) {
+      for (int d = 0; d < 3; d++) {
+        in[d * nC + v] /= n;
+      }
+      nScaled++;
+    }
+    maxN = std::max(maxN, n);
+    if (n > 0.5f) { nHalf++; }
+  }
+  // Zero-pad to the solver grid, centred as the crop of the output (TOps::Pad)
+  auto      out = std::make_shared<std::vector<float>>(3 * nS, 0.f);
+  Sz3 const left{(solver[0] - crop[0] + 1) / 2, (solver[1] - crop[1] + 1) / 2, (solver[2] - crop[2] + 1) / 2};
+  for (int d = 0; d < 3; d++) {
+    for (Index k = 0; k < crop[2]; k++) {
+      for (Index j = 0; j < crop[1]; j++) {
+        float const *src = in.data() + d * nC + crop[0] * (j + crop[1] * k);
+        float       *dst = out->data() + d * nS + left[0] + solver[0] * ((j + left[1]) + solver[1] * (k + left[2]));
+        std::copy_n(src, crop[0], dst);
+      }
+    }
+  }
+  Log::Print("Guide", "Guided TGV: field {} padded to {} at {}, max |ξ| {:.4f}, |ξ| > 0.5 in {:.2f}% of its voxels{}", crop,
+             solver, left, std::min(maxN, 1.f), 100.f * nHalf / nC,
+             nScaled ? fmt::format(", {} voxels rescaled to |ξ| = 1", nScaled) : std::string());
+  return out;
 }
 
 } // namespace rl
