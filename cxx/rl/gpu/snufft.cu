@@ -343,6 +343,12 @@ template <int FW> void LaunchInterp(unsigned const nb, Geo const &g, Kern const 
  * point: for each of the FW² rows of cells in reach one contiguous run of samples. The point is then added to the grid,
  * once per bin, the only atomics.
  *
+ * Coil batching: a pass spreads nb = (coils of the pass) x nbk images, image b = basis image b % nbk of coil c + b / nbk,
+ * into consecutive grids of the workspace. Staging, the cell search and the walk over the samples in reach of a point do
+ * not depend on the number of images, so they are shared by the coils of the pass: 6 images per pass cost ~1.9x one
+ * (RTX 2080, width 4), beyond 6 the block's shared memory and registers take the gain back. Every image is summed in the
+ * same order whatever the batch.
+ *
  * Why not an atomic add per tap: a centre-out trajectory starts every spoke at the k-space centre, and the atomics there
  * (about 10⁶ per point, in sequence) were both slow and inaccurate (float sums of that length). Here a point sums at most
  * MaxBin terms per bin, then one partial sum per bin; the summation order within a bin is fixed. Shared-memory atomics are
@@ -369,7 +375,8 @@ template <int FW, int NBT> __global__ void __launch_bounds__(256) SpreadGather(G
                                                                            float2 *__restrict__ ws,
                                                                            int const c,
                                                                            int const b0,
-                                                                           int const nb)
+                                                                           int const nb,
+                                                                           int const nbk)
 {
   constexpr int T = TileSz, H = FW / 2, P = T + FW - 1, P3 = P * P * P, T3 = T * T * T;
   __shared__ short  scell[MaxBin]; // Cell of the sample inside the tile
@@ -386,7 +393,6 @@ template <int FW, int NBT> __global__ void __launch_bounds__(256) SpreadGather(G
     float4 const    of = smp.off[is];
     float2 const    y0 = fromFull ? in[c + (long long)g.nC * smp.idx[is]] : in[is];
     float const     base = ((ki.x + ki.y + ki.z - 3 * (FW / 2)) & 1) ? -1.f : 1.f;
-    float2 const    y = make_float2(y0.x * base, y0.y * base);
     scell[i] = short(((ki.z - bin.z0) * T + (ki.y - bin.y0)) * T + (ki.x - bin.x0));
     scx[i] = char(ki.x - bin.x0);
     float w[FW];
@@ -408,11 +414,16 @@ template <int FW, int NBT> __global__ void __launch_bounds__(256) SpreadGather(G
     int const brow = smp.brow[is];
 #pragma unroll
     for (int b = 0; b < NBT; b++) {
-      float2 v = y;
-      if (brow >= 0 && b < nb) {
-        float2 const e = basis[brow + b0 + b];
-        float2 const phi = make_float2(e.x * bscale, -(e.y * bscale)); // conj
-        v = (phi.x == 0.f && phi.y == 0.f) ? make_float2(0.f, 0.f) : CMul(phi, y);
+      float2 v = make_float2(0.f, 0.f);
+      if (b < nb) {
+        int const    cc = b / nbk, bb = b - cc * nbk; // Coil of the pass, basis image
+        float2 const yc0 = cc == 0 ? y0 : (fromFull ? in[c + cc + (long long)g.nC * smp.idx[is]] : in[is + cc * smp.n]);
+        v = make_float2(yc0.x * base, yc0.y * base);
+        if (brow >= 0) {
+          float2 const e = basis[brow + b0 + bb];
+          float2 const phi = make_float2(e.x * bscale, -(e.y * bscale)); // conj
+          v = (phi.x == 0.f && phi.y == 0.f) ? make_float2(0.f, 0.f) : CMul(phi, v);
+        }
       }
       sv[i][b] = v;
     }
@@ -498,18 +509,19 @@ template <int FW, int NBT> __global__ void __launch_bounds__(256) SpreadGather(G
 
 template <int FW> void LaunchSpread(int const nB, unsigned const nBins, Geo const &g, Kern const &k, Samples const &smp,
                                     Bin const *bins, float2 const *in, bool const fromFull, float2 const *basis,
-                                    float const bscale, float2 *ws, int const c)
+                                    float const bscale, float2 *ws, int const c, int const nbk)
 {
-  for (int b0 = 0; b0 < nB; b0 += 8) { // At most 8 basis images per pass (shared memory and registers)
+  // nB images: the nbk basis images of one coil, or of several coils when they fit one pass (nB <= 8)
+  for (int b0 = 0; b0 < nB; b0 += 8) { // At most 8 images per pass (shared memory and registers)
     int const nb = std::min(8, nB - b0);
     switch (nb) {
-    case 1: SpreadGather<FW, 1><<<nBins, 256>>>(g, k, smp, bins, in, fromFull, basis, bscale, ws, c, b0, nb); break;
-    case 2: SpreadGather<FW, 2><<<nBins, 256>>>(g, k, smp, bins, in, fromFull, basis, bscale, ws, c, b0, nb); break;
-    case 3: SpreadGather<FW, 3><<<nBins, 256>>>(g, k, smp, bins, in, fromFull, basis, bscale, ws, c, b0, nb); break;
-    case 4: SpreadGather<FW, 4><<<nBins, 256>>>(g, k, smp, bins, in, fromFull, basis, bscale, ws, c, b0, nb); break;
-    case 5: SpreadGather<FW, 5><<<nBins, 256>>>(g, k, smp, bins, in, fromFull, basis, bscale, ws, c, b0, nb); break;
-    case 6: SpreadGather<FW, 6><<<nBins, 256>>>(g, k, smp, bins, in, fromFull, basis, bscale, ws, c, b0, nb); break;
-    default: SpreadGather<FW, 8><<<nBins, 256>>>(g, k, smp, bins, in, fromFull, basis, bscale, ws, c, b0, nb); break;
+    case 1: SpreadGather<FW, 1><<<nBins, 256>>>(g, k, smp, bins, in, fromFull, basis, bscale, ws, c, b0, nb, nbk); break;
+    case 2: SpreadGather<FW, 2><<<nBins, 256>>>(g, k, smp, bins, in, fromFull, basis, bscale, ws, c, b0, nb, nbk); break;
+    case 3: SpreadGather<FW, 3><<<nBins, 256>>>(g, k, smp, bins, in, fromFull, basis, bscale, ws, c, b0, nb, nbk); break;
+    case 4: SpreadGather<FW, 4><<<nBins, 256>>>(g, k, smp, bins, in, fromFull, basis, bscale, ws, c, b0, nb, nbk); break;
+    case 5: SpreadGather<FW, 5><<<nBins, 256>>>(g, k, smp, bins, in, fromFull, basis, bscale, ws, c, b0, nb, nbk); break;
+    case 6: SpreadGather<FW, 6><<<nBins, 256>>>(g, k, smp, bins, in, fromFull, basis, bscale, ws, c, b0, nb, nbk); break;
+    default: SpreadGather<FW, 8><<<nBins, 256>>>(g, k, smp, bins, in, fromFull, basis, bscale, ws, c, b0, nb, nbk); break;
     }
     Check(cudaGetLastError(), "spread");
   }
@@ -609,6 +621,8 @@ struct SNUFFT::Impl
   DBuf<float2> maps, basis, ws, yk, xin, xout, kfull;
   DBuf<float>  apo;
   long long    nValid = 0;
+  int          CB = 1;            // Coils per spreading pass: ws holds CB grids (x nB), yk CB channels
+  bool         batchChosen = false; // By the caller (setCoilBatch) or by the host interface's first use
   long long    nCompact = 0; // Compact samples and their bins are first in device order
   unsigned     compactBins = 0;
   float        bscale = 1.f;
@@ -624,8 +638,16 @@ struct SNUFFT::Impl
   auto samples() const -> Samples { return Samples{ki.p, off.p, idx.p, brow.p, nValid, 0, nValid}; }
   void interp(int const c, bool const weightedOut, float2 *out, bool const toFull, Dual const d = {}) const;
   void hostBuffers(); // The staging vectors of the host-pointer interface, allocated when first used
-  void spread(int const c, float2 const *in, bool const fromFull) const;
-  void fft(bool const fwd) const;
+  // Spreads nc coils from c on into the first nc grids of the workspace; in: the samples of coil c, the others follow
+  void spread(int const c, float2 const *in, bool const fromFull, int const nc = 1) const;
+  void fft(bool const fwd, int const slot = 0) const; // On grid `slot` of the workspace
+  auto grid(int const slot) const -> float2 * { return ws.p + slot * geo.G * geo.nB; }
+  auto maxBatch() const -> int { return std::max(1, std::min(int(geo.nC), 8 / int(geo.nB))); } // One pass: 8 images
+  auto bestBatch() const -> int // Fastest per image at 6 images per pass; 4 basis images: 2 coils are still a gain
+  {
+    return std::max(1, std::min(int(geo.nC), geo.nB == 4 ? 2 : 6 / int(geo.nB)));
+  }
+  auto setBatch(int const n, size_t const keepFree) -> int;
   void record(int const i) const { Check(cudaEventRecord(ev[i].e), "event record"); }
   auto elapsed(int const a, int const b) const -> double
   {
@@ -793,11 +815,32 @@ SNUFFT::Impl::Impl(SNUFFTSetup const &s)
   Check(cufftPlanMany(&plan, 3, n, nullptr, 1, int(geo.G), nullptr, 1, int(geo.G), CUFFT_C2C, int(s.nB)), "plan");
 }
 
-void SNUFFT::Impl::fft(bool const fwd) const
+void SNUFFT::Impl::fft(bool const fwd, int const slot) const
 {
-  Check(cufftExecC2C(plan, reinterpret_cast<cufftComplex *>(ws.p), reinterpret_cast<cufftComplex *>(ws.p),
-                     fwd ? CUFFT_FORWARD : CUFFT_INVERSE),
-        "exec");
+  auto const w = reinterpret_cast<cufftComplex *>(grid(slot));
+  Check(cufftExecC2C(plan, w, w, fwd ? CUFFT_FORWARD : CUFFT_INVERSE), "exec");
+}
+
+/* Coils per spreading pass. n >= 1: that many (at most maxBatch); n = 0: bestBatch, or as many of it as fit the free device
+ * memory with keepFree bytes left. Each coil of a pass needs its own grids and, for the normal operator, its k-space.
+ */
+auto SNUFFT::Impl::setBatch(int const n, size_t const keepFree) -> int
+{
+  int          target = n > 0 ? std::min(n, maxBatch()) : bestBatch();
+  size_t const per = (geo.G * geo.nB + nValid) * sizeof(float2);
+  if (n == 0 && target > CB) {
+    size_t const free = DeviceFreeBytes();
+    while (target > CB && (target - CB) * per + keepFree > free) {
+      target--;
+    }
+  }
+  if (target != CB) {
+    Check(cudaDeviceSynchronize(), "sync");
+    ws.alloc(geo.G * geo.nB * target);
+    yk.alloc(nValid * target);
+    CB = target;
+  }
+  return CB;
 }
 
 void SNUFFT::Impl::hostBuffers()
@@ -805,6 +848,11 @@ void SNUFFT::Impl::hostBuffers()
   if (xin.n == 0) {
     xin.alloc(geo.N * set.nB);
     xout.alloc(geo.N * set.nB);
+  }
+  if (!batchChosen) { // The host interface batches the coils when the device has room (kfull may still be allocated)
+    batchChosen = true;
+    size_t const kfullBytes = kfull.n ? 0 : size_t(set.nC) * set.nSamp * set.nTrace * sizeof(float2);
+    setBatch(0, kfullBytes + (size_t(512) << 20));
   }
 }
 
@@ -834,25 +882,25 @@ void SNUFFT::Impl::interp(int const c, bool const weightedOut, float2 *out, bool
   Check(cudaGetLastError(), "interp");
 }
 
-void SNUFFT::Impl::spread(int const c, float2 const *in, bool const fromFull) const
+void SNUFFT::Impl::spread(int const c, float2 const *in, bool const fromFull, int const nc) const
 {
-  Check(cudaMemsetAsync(ws.p, 0, ws.bytes()), "memset");
+  Check(cudaMemsetAsync(ws.p, 0, geo.G * geo.nB * nc * sizeof(float2)), "memset");
   auto const     smp = samples();
   if (compactBins > 0) {
     switch (FW) {
-    case 5: LaunchSpread<4>(geo.nB, compactBins, geo, kern, smp, bins.p, in, fromFull, basis.p, bscale, ws.p, c); break;
-    case 7: LaunchSpread<6>(geo.nB, compactBins, geo, kern, smp, bins.p, in, fromFull, basis.p, bscale, ws.p, c); break;
-    case 9: LaunchSpread<8>(geo.nB, compactBins, geo, kern, smp, bins.p, in, fromFull, basis.p, bscale, ws.p, c); break;
+    case 5: LaunchSpread<4>(geo.nB * nc, compactBins, geo, kern, smp, bins.p, in, fromFull, basis.p, bscale, ws.p, c, geo.nB); break;
+    case 7: LaunchSpread<6>(geo.nB * nc, compactBins, geo, kern, smp, bins.p, in, fromFull, basis.p, bscale, ws.p, c, geo.nB); break;
+    case 9: LaunchSpread<8>(geo.nB * nc, compactBins, geo, kern, smp, bins.p, in, fromFull, basis.p, bscale, ws.p, c, geo.nB); break;
     }
   }
   if (compactBins == bins.n) { return; }
   unsigned const nBins = bins.n - compactBins;
   auto const fullBins = bins.p + compactBins;
   switch (FW) {
-  case 1: LaunchSpread<1>(geo.nB, nBins, geo, kern, smp, fullBins, in, fromFull, basis.p, bscale, ws.p, c); break;
-  case 5: LaunchSpread<5>(geo.nB, nBins, geo, kern, smp, fullBins, in, fromFull, basis.p, bscale, ws.p, c); break;
-  case 7: LaunchSpread<7>(geo.nB, nBins, geo, kern, smp, fullBins, in, fromFull, basis.p, bscale, ws.p, c); break;
-  case 9: LaunchSpread<9>(geo.nB, nBins, geo, kern, smp, fullBins, in, fromFull, basis.p, bscale, ws.p, c); break;
+  case 1: LaunchSpread<1>(geo.nB * nc, nBins, geo, kern, smp, fullBins, in, fromFull, basis.p, bscale, ws.p, c, geo.nB); break;
+  case 5: LaunchSpread<5>(geo.nB * nc, nBins, geo, kern, smp, fullBins, in, fromFull, basis.p, bscale, ws.p, c, geo.nB); break;
+  case 7: LaunchSpread<7>(geo.nB * nc, nBins, geo, kern, smp, fullBins, in, fromFull, basis.p, bscale, ws.p, c, geo.nB); break;
+  case 9: LaunchSpread<9>(geo.nB * nc, nBins, geo, kern, smp, fullBins, in, fromFull, basis.p, bscale, ws.p, c, geo.nB); break;
   }
 }
 
@@ -988,18 +1036,23 @@ void SNUFFT::adjoint(Cxf const *y, Cxf *x, float const s) const
   Check(cudaMemcpy(m.kfull.p, y, m.kfull.bytes(), cudaMemcpyHostToDevice), "copy y");
   m.record(1);
   t.copyIn += m.elapsed(0, 1);
-  for (int c = 0; c < m.geo.nC; c++) {
-    m.spread(c, m.kfull.p, true);
+  for (int c = 0; c < m.geo.nC; c += m.CB) {
+    int const nc = std::min(m.CB, m.geo.nC - c);
+    m.spread(c, m.kfull.p, true, nc);
     m.record(2);
-    m.fft(false);
-    m.record(3);
-    Collect<<<Blocks(m.geo.N), Threads>>>(m.geo, m.ws.p, m.maps.p, m.apo.p, m.xout.p, c, s, c == 0, c == m.geo.nC - 1);
-    Check(cudaGetLastError(), "collect");
-    m.record(4);
-    Check(cudaEventSynchronize(m.ev[4].e), "sync");
     t.spread += m.elapsed(1, 2);
-    t.ifft += m.elapsed(2, 3);
-    t.collect += m.elapsed(3, 4);
+    for (int cc = 0; cc < nc; cc++) {
+      m.fft(false, cc);
+      m.record(3);
+      Collect<<<Blocks(m.geo.N), Threads>>>(m.geo, m.grid(cc), m.maps.p, m.apo.p, m.xout.p, c + cc, s, c + cc == 0,
+                                            c + cc == m.geo.nC - 1);
+      Check(cudaGetLastError(), "collect");
+      m.record(4);
+      Check(cudaEventSynchronize(m.ev[4].e), "sync");
+      t.ifft += m.elapsed(2, 3);
+      t.collect += m.elapsed(3, 4);
+      m.record(2);
+    }
     m.record(1);
   }
   Check(cudaMemcpy(x, m.xout.p, m.xout.bytes(), cudaMemcpyDeviceToHost), "copy x");
@@ -1018,7 +1071,8 @@ void SNUFFT::gridAdjoint(Cxf const *y, Cxf *grid) const
     m.spread(c, m.kfull.p, true);
     Unsign<<<Blocks(m.geo.G), Threads>>>(m.geo, m.ws.p);
     Check(cudaGetLastError(), "unsign");
-    Check(cudaMemcpy(grid + m.ws.n * c, m.ws.p, m.ws.bytes(), cudaMemcpyDeviceToHost), "copy grid");
+    size_t const n = m.geo.G * m.geo.nB; // One coil's grids
+    Check(cudaMemcpy(grid + n * c, m.ws.p, n * sizeof(float2), cudaMemcpyDeviceToHost), "copy grid");
   }
 }
 
@@ -1031,28 +1085,37 @@ void SNUFFT::normal(Cxf const *x, Cxf *y, float const s) const
   Check(cudaMemcpy(m.xin.p, x, m.xin.bytes(), cudaMemcpyHostToDevice), "copy x");
   m.record(1);
   t.copyIn += m.elapsed(0, 1);
-  for (int c = 0; c < m.geo.nC; c++) {
-    Expand<<<Blocks(m.geo.G), Threads>>>(m.geo, m.xin.p, m.maps.p, m.apo.p, m.ws.p, c, 1.f);
-    Check(cudaGetLastError(), "expand");
-    m.record(2);
-    m.fft(true);
-    m.record(3);
-    m.interp(c, m.weighted, m.yk.p, false);
-    m.record(4);
-    m.spread(c, m.yk.p, false);
+  for (int c = 0; c < m.geo.nC; c += m.CB) { // The coils of a pass: forward each into yk, one spreading, back each
+    int const nc = std::min(m.CB, m.geo.nC - c);
+    for (int cc = 0; cc < nc; cc++) {
+      Expand<<<Blocks(m.geo.G), Threads>>>(m.geo, m.xin.p, m.maps.p, m.apo.p, m.ws.p, c + cc, 1.f);
+      Check(cudaGetLastError(), "expand");
+      m.record(2);
+      m.fft(true);
+      m.record(3);
+      m.interp(c + cc, m.weighted, m.yk.p + m.nValid * cc, false);
+      m.record(4);
+      Check(cudaEventSynchronize(m.ev[4].e), "sync");
+      t.expand += m.elapsed(1, 2);
+      t.fft += m.elapsed(2, 3);
+      t.interp += m.elapsed(3, 4);
+      m.record(1);
+    }
+    m.spread(c, m.yk.p, false, nc);
     m.record(5);
-    m.fft(false);
-    m.record(6);
-    Collect<<<Blocks(m.geo.N), Threads>>>(m.geo, m.ws.p, m.maps.p, m.apo.p, m.xout.p, c, s, c == 0, c == m.geo.nC - 1);
-    Check(cudaGetLastError(), "collect");
-    m.record(7);
-    Check(cudaEventSynchronize(m.ev[7].e), "sync");
-    t.expand += m.elapsed(1, 2);
-    t.fft += m.elapsed(2, 3);
-    t.interp += m.elapsed(3, 4);
-    t.spread += m.elapsed(4, 5);
-    t.ifft += m.elapsed(5, 6);
-    t.collect += m.elapsed(6, 7);
+    t.spread += m.elapsed(1, 5);
+    for (int cc = 0; cc < nc; cc++) {
+      m.fft(false, cc);
+      m.record(6);
+      Collect<<<Blocks(m.geo.N), Threads>>>(m.geo, m.grid(cc), m.maps.p, m.apo.p, m.xout.p, c + cc, s, c + cc == 0,
+                                            c + cc == m.geo.nC - 1);
+      Check(cudaGetLastError(), "collect");
+      m.record(7);
+      Check(cudaEventSynchronize(m.ev[7].e), "sync");
+      t.ifft += m.elapsed(5, 6);
+      t.collect += m.elapsed(6, 7);
+      m.record(5);
+    }
     m.record(1);
   }
   Check(cudaMemcpy(y, m.xout.p, m.xout.bytes(), cudaMemcpyDeviceToHost), "copy x");
@@ -1061,6 +1124,14 @@ void SNUFFT::normal(Cxf const *x, Cxf *y, float const s) const
   t.copyOut += m.elapsed(1, 2);
   t.calls++;
 }
+
+auto SNUFFT::setCoilBatch(int const n, size_t const keepFree) const -> int
+{
+  impl_->batchChosen = true;
+  return impl_->setBatch(n, keepFree);
+}
+
+auto SNUFFT::coilBatch() const -> int { return impl_->CB; }
 
 auto SNUFFT::nK() const -> int64_t { return impl_->nValid; }
 auto SNUFFT::nC() const -> int64_t { return impl_->set.nC; }
@@ -1149,11 +1220,15 @@ void SNUFFT::adjointD(Cxf const *y, Cxf *x, float const s, bool const add) const
   auto const &m = *impl_;
   auto const  yd = reinterpret_cast<float2 const *>(y);
   auto const  xd = reinterpret_cast<float2 *>(x);
-  for (int c = 0; c < m.geo.nC; c++) {
-    m.spread(c, yd + m.nValid * c, false);
-    m.fft(false);
-    Collect<<<Blocks(m.geo.N), Threads>>>(m.geo, m.ws.p, m.maps.p, m.apo.p, xd, c, s, c == 0, c == m.geo.nC - 1, add);
-    Check(cudaGetLastError(), "collect");
+  for (int c = 0; c < m.geo.nC; c += m.CB) {
+    int const nc = std::min(m.CB, m.geo.nC - c);
+    m.spread(c, yd + m.nValid * c, false, nc);
+    for (int cc = 0; cc < nc; cc++) {
+      m.fft(false, cc);
+      Collect<<<Blocks(m.geo.N), Threads>>>(m.geo, m.grid(cc), m.maps.p, m.apo.p, xd, c + cc, s, c + cc == 0,
+                                            c + cc == m.geo.nC - 1, add);
+      Check(cudaGetLastError(), "collect");
+    }
   }
 }
 
@@ -1162,15 +1237,21 @@ void SNUFFT::normalD(Cxf const *x, Cxf *y, float const s) const
   auto const &m = *impl_;
   auto const  xd = reinterpret_cast<float2 const *>(x);
   auto const  yd = reinterpret_cast<float2 *>(y);
-  for (int c = 0; c < m.geo.nC; c++) {
-    Expand<<<Blocks(m.geo.G), Threads>>>(m.geo, xd, m.maps.p, m.apo.p, m.ws.p, c, 1.f);
-    Check(cudaGetLastError(), "expand");
-    m.fft(true);
-    m.interp(c, m.weighted, m.yk.p, false);
-    m.spread(c, m.yk.p, false);
-    m.fft(false);
-    Collect<<<Blocks(m.geo.N), Threads>>>(m.geo, m.ws.p, m.maps.p, m.apo.p, yd, c, s, c == 0, c == m.geo.nC - 1);
-    Check(cudaGetLastError(), "collect");
+  for (int c = 0; c < m.geo.nC; c += m.CB) {
+    int const nc = std::min(m.CB, m.geo.nC - c);
+    for (int cc = 0; cc < nc; cc++) {
+      Expand<<<Blocks(m.geo.G), Threads>>>(m.geo, xd, m.maps.p, m.apo.p, m.ws.p, c + cc, 1.f);
+      Check(cudaGetLastError(), "expand");
+      m.fft(true);
+      m.interp(c + cc, m.weighted, m.yk.p + m.nValid * cc, false);
+    }
+    m.spread(c, m.yk.p, false, nc);
+    for (int cc = 0; cc < nc; cc++) {
+      m.fft(false, cc);
+      Collect<<<Blocks(m.geo.N), Threads>>>(m.geo, m.grid(cc), m.maps.p, m.apo.p, yd, c + cc, s, c + cc == 0,
+                                            c + cc == m.geo.nC - 1);
+      Check(cudaGetLastError(), "collect");
+    }
   }
 }
 

@@ -298,3 +298,99 @@ TEST_CASE("SNUFFT-device", "[op][gpu]")
     CHECK(RelDiff(r, e) == Approx(0).margin(tol));
   }
 }
+
+/*
+ * Coil batching (SNUFFT::setCoilBatch): the adjoint and the normal operator with several coils per spreading pass against
+ * one coil per pass, on the device and the host pointers. 5 coils, so every batch size leaves a partial last pass; weights
+ * per channel and random maps, so a coil taken from or written to the wrong place shows.
+ */
+TEST_CASE("SNUFFT-coil-batch", "[op][gpu]")
+{
+  Index const kW = GENERATE(0, 4, 6); // 0: top-hat
+  Index const nB = GENERATE(1, 2, 3, 4, 5);
+  Index const nC = 5, nS = 16, nT = 24;
+  INFO("kW " << kW << " nB " << nB);
+  Sz3 const matrix{12, 10, 8};
+  Re3       points(3, nS, nT);
+  points.setRandom();
+  for (Index id = 0; id < 3; id++) {
+    points.chip<0>(id) = points.chip<0>(id) * (0.45f * matrix[id]);
+  }
+  for (int d = 0; d < 3; ++d) { // On the grid: the full stencil next to the compact ones
+    points(d, 0, 0) = 0.f;
+    points(d, 1, 0) = 1.f;
+  }
+  TrajectoryN<3> const traj(points, matrix);
+  Basis                basis(nB, 1, nT);
+  basis.B.setRandom();
+  GridOpts<3> opts{.osamp = 1.3f, .tophat = kW == 0, .kW = kW == 0 ? 4 : kW};
+  Cx5         maps(AddBack(traj.matrixForFOV(opts.fov), 1, nC));
+  maps.setRandom();
+  Re3 W(nC, nS, nT);
+  W.setRandom();
+  W = W.abs() + 0.1f;
+  auto const  op = TOps::MakeSENSENUFFTGPU(opts, traj, maps, nB > 1 ? &basis : nullptr, W);
+  auto const  dev = op->device();
+  Index const nK = dev->nK();
+  int const   most = std::max(1, std::min<int>(nC, 8 / nB));
+  int const   best = std::max(1, std::min<int>(nC, nB == 4 ? 2 : 6 / nB));
+  REQUIRE(dev->coilBatch() == 1);
+
+  Cx4 x(op->ishape), x0(op->ishape);
+  Cx3 y(op->oshape);
+  x.setRandom();
+  x0.setRandom();
+  y.setRandom();
+  float const       s = 0.7f, tol = 2.e-6f;
+  size_t const      xb = x.size() * sizeof(Cx), kb = nC * nK * sizeof(Cx);
+  gpu::DeviceBuffer dx(xb), dx2(xb), dk(kb);
+  auto const        X = dx.as<gpu::Cxf>(), X2 = dx2.as<gpu::Cxf>(), K = dk.as<gpu::Cxf>();
+  dx.upload(x.data(), xb);
+  dev->toDeviceOrder(reinterpret_cast<gpu::Cxf const *>(y.data()), K);
+
+  struct Results
+  {
+    Cx4 adj, add, normal, hostAdj, hostNormal;
+  };
+  auto const run = [&](int const n, int const expected) {
+    REQUIRE(dev->setCoilBatch(n) == expected);
+    REQUIRE(dev->coilBatch() == expected);
+    Results r{Cx4(op->ishape), Cx4(op->ishape), Cx4(op->ishape), Cx4(op->ishape), Cx4(op->ishape)};
+    dev->adjointD(K, X2, s, false);
+    dx2.download(r.adj.data(), xb);
+    dx2.upload(x0.data(), xb);
+    dev->adjointD(K, X2, s, true);
+    dx2.download(r.add.data(), xb);
+    dev->normalD(X, X2, s);
+    dx2.download(r.normal.data(), xb);
+    r.hostAdj = op->adjoint(y, s);
+    r.hostNormal = op->normal()->forward(x, s);
+    REQUIRE(dev->coilBatch() == expected); // The host interface keeps the caller's choice
+    return r;
+  };
+  Results const one = run(1, 1);
+  CHECK(Norm<false>(one.adj) > 0.f);
+  CHECK(RelDiff(one.hostAdj, one.adj) == Approx(0).margin(tol));
+  CHECK(RelDiff(one.hostNormal, one.normal) == Approx(0).margin(tol));
+  for (int const n : {2, 3, 0, 8, 1}) {
+    int const expected = n == 0 ? best : std::min(n, most);
+    INFO("coils per pass " << n << " -> " << expected);
+    Results const r = run(n, expected);
+    CHECK(RelDiff(r.adj, one.adj) == Approx(0).margin(tol));
+    CHECK(RelDiff(r.add, one.add) == Approx(0).margin(tol));
+    CHECK(RelDiff(r.normal, one.normal) == Approx(0).margin(tol));
+    CHECK(RelDiff(r.hostAdj, one.hostAdj) == Approx(0).margin(tol));
+    CHECK(RelDiff(r.hostNormal, one.hostNormal) == Approx(0).margin(tol));
+  }
+  // The forward operator and the fused dual step use the first grid only, whatever the batch
+  dev->setCoilBatch(most);
+  gpu::DeviceBuffer dk2(kb);
+  dev->forwardD(X, dk2.as<gpu::Cxf>(), s);
+  Cx3 yf(op->oshape);
+  dev->fromDeviceOrder(dk2.as<gpu::Cxf>(), reinterpret_cast<gpu::Cxf *>(yf.data()));
+  dev->setCoilBatch(1);
+  dev->forwardD(X, dk2.as<gpu::Cxf>(), s);
+  Cx3 yf1(op->oshape);
+  dev->fromDeviceOrder(dk2.as<gpu::Cxf>(), reinterpret_cast<gpu::Cxf *>(yf1.data()));
+  CHECK(RelDiff(yf, yf1) == 0.f);
+}

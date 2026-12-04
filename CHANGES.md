@@ -16,6 +16,8 @@ sizes. Background and references: `docs/design.rst`.
 - GPU (build option `RL_CUDA`, option `--gpu`): a CUDA SENSE + NUFFT operator, the same operator as the CPU's; the ADMM
   x-update uses its normal operator; `--pdhg --gpu` runs the whole PDHG iteration on the GPU for every regularizer.
   1-channel data also run on the GPU (the NUFFT with one map of ones, as the CPU's 1-channel operator; no SENSE).
+  The gridding adjoint spreads several coils per pass when the device has room for their grids (up to 6 images =
+  coils x basis images per pass): the same result, about a third less spreading time with 3 basis images.
 - PDHG: step sizes from the estimated eigenvalue of the encoding operator and the regularizers' norm bounds (`riesling
   eig` is no longer needed); `--pdhg-weighted` (ADMM's objective); `--pdhg-ratio` and `--pdhg-auto-ratio` for the
   primal/dual step ratio; per-term step sizes `--pdhg-term-steps` and a residual stopping test `--pdhg-check` (GPU).

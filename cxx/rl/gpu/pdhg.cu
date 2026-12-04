@@ -1141,6 +1141,7 @@ void RunPDHG(SNUFFT const                                    &A,
   long long const nX = g.N * g.nB;              // One time point of x
   long long const nCK = A.nC() * A.nK();        // One time point of k-space, device order
   if ((long long)b.size() != s.nT) { throw std::runtime_error("GPU PDHG: one data set per time point"); }
+  A.setCoilBatch(1); // The vectors of the iterations come first; the operator batches coils with what is left (below)
   bool llr = false, wave = false, guided = false;
   for (auto const &t : s.terms) {
     if (!s.tgv && (t.T == Transform::TGV1 || t.T == Transform::TGV2 || t.T == Transform::TGV1G)) {
@@ -1199,6 +1200,12 @@ void RunPDHG(SNUFFT const                                    &A,
   bYd.zero();
   for (int64_t t = 0; t < s.nT; t++) {
     A.toDeviceOrder(b[t], bB.as<Cxf>() + t * nCK);
+  }
+  {
+    size_t const before = A.deviceBytes();
+    int const    cb = A.setCoilBatch(0, size_t(256) << 20);
+    log("Spreading " + std::to_string(cb) + (cb == 1 ? " coil" : " coils") + " per pass (" + GB(A.deviceBytes() - before) +
+        " more on the device, " + GB(DeviceFreeBytes()) + " left free)");
   }
 
   Reducer             red;

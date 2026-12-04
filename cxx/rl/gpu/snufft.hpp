@@ -100,6 +100,15 @@ public:
   void normal(Cxf const *x, Cxf *y, float s) const;        // y = s Aᴴ W A x, W the k-space weights (identity if none)
   void gridAdjoint(Cxf const *y, Cxf *grid) const;         // Spreading only: grid (gx, gy, gz, nB, nC), for accuracy checks
   auto nValid() const -> int64_t;                          // Samples inside the grid (the others are ignored)
+  /* Coils per spreading pass of the adjoint and the normal operator (1 when constructed). Several coils share the walk
+   * over the samples, which is most of the spreading time; each coil of a pass needs its own grids on the device. n >= 1:
+   * that many (at most 8 images = coils x basis per pass). n = 0: the fastest number for this basis size, or as many of
+   * it as fit the free device memory with keepFree bytes left. Returns the number in use. Same result within the
+   * spreading's own run-to-run rounding. The host-pointer interface chooses for itself on first use unless this was
+   * called; solvers on the device pointers call it once their own vectors are allocated.
+   */
+  auto setCoilBatch(int n, size_t keepFree = 0) const -> int;
+  auto coilBatch() const -> int;
   auto deviceBytes() const -> size_t;                      // Device memory held
   auto times() const -> SNUFFTTimes;
   void resetTimes() const;
