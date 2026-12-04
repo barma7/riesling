@@ -29,13 +29,14 @@ auto TimeCoupled(RegOpts &r) -> bool
 }
 
 // Sizes and regularizer terms of the GPU PDHG for images of the given shape (nx, ny, nz, nB, nT)
-auto GPUSetup(RegOpts &regOpts, Sz5 const shape) -> gpu::PDHGSetup
+auto GPUSetup(RegOpts &regOpts, Sz5 const shape, std::shared_ptr<std::vector<float> const> const &guide) -> gpu::PDHGSetup
 {
   auto const     g = GPURegularizers(regOpts, shape);
   gpu::PDHGSetup s;
   s.nx = shape[0], s.ny = shape[1], s.nz = shape[2], s.nB = shape[3], s.nT = shape[4];
   s.terms = g.terms;
   s.tgv = g.tgv;
+  s.guide = guide; // --tgv-guide (LoadTGVGuide), else null
   return s;
 }
 } // namespace
@@ -100,6 +101,12 @@ template <int ND> void run_recon_rlsq(args::Subparser &parser)
     auto const   shape = R.A->ishape;
     TOps::Pad<5> oc(Concatenate(traj.matrixForFOV(cropFov.Get()), LastN<5 - ND>(shape)), shape);
     Cx5          out(AddBack(FirstN<4>(oc.ishape), nT));
+    // --tgv-guide: one field for all time points, on the grid of the written image
+    std::shared_ptr<std::vector<float> const> guide;
+    if (regOpts.tgvGuide) {
+      if (!(pdhg && R.G)) { throw Log::Failure(cmd, "--tgv-guide is implemented for the GPU PDHG only (--pdhg --gpu)"); }
+      guide = LoadTGVGuide(regOpts.tgvGuide.Get(), FirstN<3>(oc.ishape), FirstN<3>(shape));
+    }
     for (Index it = 0; it < nT; it++) {
       Log::Print(cmd, "Time point {} of {}", it + 1, nT);
       Cx5 nc = noncart.slice(Sz5{0, 0, 0, 0, it}, tshape);
@@ -110,7 +117,7 @@ template <int ND> void run_recon_rlsq(args::Subparser &parser)
         auto debug = [shape, it](Index const ii, Ops::Op::Vector const &xv) {
           if (Log::IsDebugging()) { Log::Tensor(fmt::format("pdhg-x-t{}-{:02d}", it, ii), shape, xv.data(), HD5::Dims::Images); }
         };
-        x = PDHG::RunGPU(nc, *R.G, GPUSetup(regOpts, shape), pdhgArgs.Get(), debug, debugIters.Get());
+        x = PDHG::RunGPU(nc, *R.G, GPUSetup(regOpts, shape, guide), pdhgArgs.Get(), debug, debugIters.Get());
       } else {
         auto [reg, A, ext_x] = Regularizers(regOpts, R.A);
         if (pdhg) {
@@ -164,7 +171,14 @@ template <int ND> void run_recon_rlsq(args::Subparser &parser)
   auto const shape = R.A->ishape;
   float const scale = ScaleData(scaling.Get(), R.A, R.M, CollapseToVector(noncart));
   if (scale != 1.f) { noncart.device(Threads::TensorDevice()) = noncart * Cx(scale); }
-  auto [reg, A, ext_x] = Regularizers(regOpts, R.A);
+  // --tgv-guide: GPU PDHG only, which does not use the CPU regularizers (they reject the option)
+  std::shared_ptr<std::vector<float> const> guide;
+  if (regOpts.tgvGuide) {
+    if (!(pdhg && R.G)) { throw Log::Failure(cmd, "--tgv-guide is implemented for the GPU PDHG only (--pdhg --gpu)"); }
+    Sz5 const cshape = Concatenate(traj.matrixForFOV(cropFov.Get()), LastN<5 - ND>(shape));
+    guide = LoadTGVGuide(regOpts.tgvGuide.Get(), FirstN<3>(cshape), FirstN<3>(shape));
+  }
+  auto [reg, A, ext_x] = guide ? Regularizers_t{} : Regularizers(regOpts, R.A);
 
   Ops::Op::Vector x;
   if (pdhg && R.G) { // All of the iterations on the GPU
@@ -172,7 +186,7 @@ template <int ND> void run_recon_rlsq(args::Subparser &parser)
     auto debug = [shape](Index const ii, Ops::Op::Vector const &xv) {
       if (Log::IsDebugging()) { Log::Tensor(fmt::format("pdhg-x-{:02d}", ii), shape, xv.data(), HD5::Dims::Images); }
     };
-    x = PDHG::RunGPU(noncart, *R.G, GPUSetup(regOpts, shape), pdhgArgs.Get(), debug, debugIters.Get());
+    x = PDHG::RunGPU(noncart, *R.G, GPUSetup(regOpts, shape, guide), pdhgArgs.Get(), debug, debugIters.Get());
     ext_x = nullptr; // x only
   } else if (pdhg) {
     PDHG::Debug debug = [shape, ext_x, di = debugIters.Get()](Index const ii, PDHG::Vector const &dx, PDHG::Vector const &x̅) {

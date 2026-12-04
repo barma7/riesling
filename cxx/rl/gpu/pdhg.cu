@@ -94,6 +94,7 @@ auto Components(Transform const T) -> int
   case Transform::TGV1: return 3;
   case Transform::TGV2: return 6;
   case Transform::Lap: return 1;
+  case Transform::TGV1G: return 3;
   }
   return 1;
 }
@@ -109,12 +110,31 @@ __device__ inline auto LapW(int const di, int const dj, int const dk) -> float
  * Element (i, j, k, b, t, comp) of T xh, xh = [x; v]. Circular boundaries. Grad: forward differences (x[i + e_d] - x[i]),
  * GradVec: backward differences (u[i] - u[i - e_d]) as rl/op/grad.cpp.
  */
+// (I - ξ ξᵀ) e for the 3 components e of one voxel: component comp
+__device__ inline auto Guided(float2 const e[3], float const q[3], int const comp) -> float2
+{
+  float2 const s = make_float2(q[0] * e[0].x + q[1] * e[1].x + q[2] * e[2].x, q[0] * e[0].y + q[1] * e[1].y + q[2] * e[2].y);
+  return make_float2(e[comp].x - q[comp] * s.x, e[comp].y - q[comp] * s.y);
+}
+
 template <Transform T>
 __device__ inline auto Elem(Vol const &g, Coef const &c, float2 const *__restrict__ xh, int const i, int const j, int const k,
-                            int const b, int const t, int const comp) -> float2
+                            int const b, int const t, int const comp, float const *__restrict__ xi) -> float2
 {
   int const bt = b + g.nB * t;
-  if constexpr (T == Transform::Identity) {
+  if constexpr (T == Transform::TGV1G) { // D (∇x - v): all 3 components of the voxel, then D = I - ξ ξᵀ
+    long long const vx = g.off(i, j, k, 0, 0);
+    float const     q[3] = {xi[vx], xi[g.N + vx], xi[2 * g.N + vx]};
+    float2 const    x0 = xh[g.off(i, j, k, bt, 0)];
+    auto const      plain = [&](int const d) {
+      float2 const xn = d == 0 ? xh[g.off(Nxt(i, g.nx), j, k, bt, 0)]
+                               : (d == 1 ? xh[g.off(i, Nxt(j, g.ny), k, bt, 0)] : xh[g.off(i, j, Nxt(k, g.nz), bt, 0)]);
+      return Sub(Scale(Sub(xn, x0), c.g), xh[g.nI + g.off(i, j, k, bt, d)]);
+    };
+    if (q[0] == 0.f && q[1] == 0.f && q[2] == 0.f) { return plain(comp); } // No guide here (e.g. the padding): 1 component
+    float2 const e[3] = {plain(0), plain(1), plain(2)};
+    return Guided(e, q, comp);
+  } else if constexpr (T == Transform::Identity) {
     return xh[g.off(i, j, k, bt, 0)];
   } else if constexpr (T == Transform::Grad || T == Transform::TGV1) {
     float2 const x0 = xh[g.off(i, j, k, bt, 0)];
@@ -166,7 +186,7 @@ __device__ inline auto Elem(Vol const &g, Coef const &c, float2 const *__restric
 template <Transform T, ProxKind P>
 __global__ void DualK(Vol const g, Coef const c, float2 const *__restrict__ xh, float2 *__restrict__ y, float const sigma,
                       float const lambda, int const G, unsigned const mask, long long const nOuter, int const nInner,
-                      float2 const *__restrict__ x, double *__restrict__ res)
+                      float2 const *__restrict__ x, double *__restrict__ res, float const *__restrict__ xi)
 {
   long long const o = blockIdx.x * (long long)blockDim.x + threadIdx.x;
   if (o >= nOuter) { return; }
@@ -193,7 +213,7 @@ __global__ void DualK(Vol const g, Coef const c, float2 const *__restrict__ xh, 
   };
   auto const u = [&](int const (&cc)[3], long long &at) {
     at = g.off(i, j, k, cc[0] + g.nB * cc[1], cc[2]);
-    float2 const e = Elem<T>(g, c, xh, i, j, k, cc[0], cc[1], cc[2]);
+    float2 const e = Elem<T>(g, c, xh, i, j, k, cc[0], cc[1], cc[2], xi);
     float2 const yo = y[at];
     return make_float2(fmaf(sigma, e.x, yo.x), fmaf(sigma, e.y, yo.y));
   };
@@ -201,7 +221,7 @@ __global__ void DualK(Vol const g, Coef const c, float2 const *__restrict__ xh, 
   auto const write = [&](int const (&cc)[3], long long const at, float2 const yn) { // y = yn, and the residual
     if (res) {
       float2 const yo = y[at];
-      float2 const e = Sub(Elem<T>(g, c, xh, i, j, k, cc[0], cc[1], cc[2]), Elem<T>(g, c, x, i, j, k, cc[0], cc[1], cc[2]));
+      float2 const e = Sub(Elem<T>(g, c, xh, i, j, k, cc[0], cc[1], cc[2], xi), Elem<T>(g, c, x, i, j, k, cc[0], cc[1], cc[2], xi));
       r2 += Res2(yo, yn, sigma, e);
     }
     y[at] = yn;
@@ -242,7 +262,7 @@ __global__ void DualK(Vol const g, Coef const c, float2 const *__restrict__ xh, 
 // (b, t) for TGV2's v
 template <Transform T>
 __global__ void AdjK(Vol const g, Coef const c, float2 const *__restrict__ y, float2 *__restrict__ X, float const a,
-                     float const av)
+                     float const av, float const *__restrict__ xi)
 {
   long long const e = blockIdx.x * (long long)blockDim.x + threadIdx.x;
   if (e >= g.nI) { return; }
@@ -253,7 +273,27 @@ __global__ void AdjK(Vol const g, Coef const c, float2 const *__restrict__ y, fl
   long long const vx = e % g.N;
   int const       bt = int(e / g.N), b = bt % g.nB, t = bt / g.nB;
   int const       i = int(vx % g.nx), j = int((vx / g.nx) % g.ny), k = int(vx / ((long long)g.nx * g.ny));
-  if constexpr (T == Transform::Grad || T == Transform::TGV1) {
+  if constexpr (T == Transform::TGV1G) {
+    // (D (∇x - v))ᴴ y = [∇ᴴ; -I] D y, D y of each voxel with its own ξ: here and at the three backward neighbours
+    auto const Dy = [&](int const ii, int const jj, int const kk, int const comp) {
+      long long const vn = g.off(ii, jj, kk, 0, 0);
+      float const     q[3] = {xi[vn], xi[g.N + vn], xi[2 * g.N + vn]};
+      if (q[0] == 0.f && q[1] == 0.f && q[2] == 0.f) { return y[g.off(ii, jj, kk, bt, comp)]; }
+      float2 const yy[3] = {y[g.off(ii, jj, kk, bt, 0)], y[g.off(ii, jj, kk, bt, 1)], y[g.off(ii, jj, kk, bt, 2)]};
+      return Guided(yy, q, comp);
+    };
+    float2 const d0 = Dy(i, j, k, 0), d1 = Dy(i, j, k, 1), d2 = Dy(i, j, k, 2);
+    float2       s = Sub(Dy(Prv(i, g.nx), j, k, 0), d0);
+    s = Add(s, Sub(Dy(i, Prv(j, g.ny), k, 1), d1));
+    s = Add(s, Sub(Dy(i, j, Prv(k, g.nz), 2), d2));
+    float const ag = a * c.g;
+    X[e] = make_float2(fmaf(ag, s.x, X[e].x), fmaf(ag, s.y, X[e].y));
+    for (int d = 0; d < 3; d++) { // v -= a D y
+      float2 const yy = d == 0 ? d0 : (d == 1 ? d1 : d2);
+      float2      &xv = X[g.nI + g.off(i, j, k, bt, d)];
+      xv = make_float2(fmaf(-av, yy.x, xv.x), fmaf(-av, yy.y, xv.y));
+    }
+  } else if constexpr (T == Transform::Grad || T == Transform::TGV1) {
     // ∇ᴴ y: Σ_d (y_d[i - e_d] - y_d[i])
     float2 s = Sub(y[g.off(Prv(i, g.nx), j, k, bt, 0)], y[g.off(i, j, k, bt, 0)]);
     s = Add(s, Sub(y[g.off(i, Prv(j, g.ny), k, bt, 1)], y[g.off(i, j, k, bt, 1)]));
@@ -962,11 +1002,14 @@ auto PDHGDeviceBytes(PDHGSetup const &s, int64_t const nC, int64_t const nK) -> 
     wave = wave || t.P == ProxKind::Wavelets;
   }
   if (llr || (wave && s.checkEvery > 0)) { n += nI; } // Second dual buffer (LLR; wavelets with residuals)
-  return size_t(n) * sizeof(float2) + 3 * RBlocks * sizeof(double);
+  size_t const guide = s.guide ? size_t(3 * s.nx * s.ny * s.nz) * sizeof(float) : 0; // ξ of guided TGV
+  return size_t(n) * sizeof(float2) + 3 * RBlocks * sizeof(double) + guide;
 }
 
-void TermDual(Term const &t, PDHGSetup const &s, Cxf const *xh, Cxf *y, float const sigma, Cxf const *x, double *res)
+void TermDual(Term const &t, PDHGSetup const &s, Cxf const *xh, Cxf *y, float const sigma, Cxf const *x, double *res,
+              float const *xi)
 {
+  if (t.T == Transform::TGV1G && !xi) { throw std::runtime_error("GPU PDHG: guided TGV without a guide field"); }
   Vol const  g = MakeVol(s);
   Coef const c = MakeCoef();
   int const  G = Components(t.T);
@@ -984,7 +1027,7 @@ void TermDual(Term const &t, PDHGSetup const &s, Cxf const *xh, Cxf *y, float co
   auto const Y = reinterpret_cast<float2 *>(y);
 #define RL_DUAL(TT, PP)                                                                                                        \
   DualK<TT, PP><<<Blocks(nOuter), Threads>>>(g, c, X, Y, sigma, t.lambda, G, mask, nOuter, nInner,                         \
-                                             reinterpret_cast<float2 const *>(x), res)
+                                             reinterpret_cast<float2 const *>(x), res, xi)
 #define RL_DUAL_P(TT)                                                                                                          \
   switch (t.P) {                                                                                                               \
   case ProxKind::L1: RL_DUAL(TT, ProxKind::L1); break;                                                                       \
@@ -999,6 +1042,7 @@ void TermDual(Term const &t, PDHGSetup const &s, Cxf const *xh, Cxf *y, float co
   case Transform::TGV1: RL_DUAL_P(Transform::TGV1); break;
   case Transform::TGV2: RL_DUAL_P(Transform::TGV2); break;
   case Transform::Lap: RL_DUAL_P(Transform::Lap); break;
+  case Transform::TGV1G: RL_DUAL_P(Transform::TGV1G); break;
   }
 #undef RL_DUAL_P
 #undef RL_DUAL
@@ -1064,19 +1108,21 @@ void WaveletDual(Term const &t, PDHGSetup const &s, Cxf const *xh, Cxf *y, float
   Check(cudaGetLastError(), "wavelet dual");
 }
 
-void TermAdjoint(Term const &t, PDHGSetup const &s, Cxf const *y, Cxf *X, float const a, float const av)
+void TermAdjoint(Term const &t, PDHGSetup const &s, Cxf const *y, Cxf *X, float const a, float const av, float const *xi)
 {
+  if (t.T == Transform::TGV1G && !xi) { throw std::runtime_error("GPU PDHG: guided TGV without a guide field"); }
   Vol const  g = MakeVol(s);
   Coef const c = MakeCoef();
   auto const Y = reinterpret_cast<float2 const *>(y);
   auto const XX = reinterpret_cast<float2 *>(X);
   switch (t.T) {
-  case Transform::Identity: AdjK<Transform::Identity><<<Blocks(g.nI), Threads>>>(g, c, Y, XX, a, av); break;
-  case Transform::Grad: AdjK<Transform::Grad><<<Blocks(g.nI), Threads>>>(g, c, Y, XX, a, av); break;
-  case Transform::GradT: AdjK<Transform::GradT><<<Blocks(g.nI), Threads>>>(g, c, Y, XX, a, av); break;
-  case Transform::TGV1: AdjK<Transform::TGV1><<<Blocks(g.nI), Threads>>>(g, c, Y, XX, a, av); break;
-  case Transform::TGV2: AdjK<Transform::TGV2><<<Blocks(g.nI), Threads>>>(g, c, Y, XX, a, av); break;
-  case Transform::Lap: AdjK<Transform::Lap><<<Blocks(g.nI), Threads>>>(g, c, Y, XX, a, av); break;
+  case Transform::Identity: AdjK<Transform::Identity><<<Blocks(g.nI), Threads>>>(g, c, Y, XX, a, av, xi); break;
+  case Transform::Grad: AdjK<Transform::Grad><<<Blocks(g.nI), Threads>>>(g, c, Y, XX, a, av, xi); break;
+  case Transform::GradT: AdjK<Transform::GradT><<<Blocks(g.nI), Threads>>>(g, c, Y, XX, a, av, xi); break;
+  case Transform::TGV1: AdjK<Transform::TGV1><<<Blocks(g.nI), Threads>>>(g, c, Y, XX, a, av, xi); break;
+  case Transform::TGV2: AdjK<Transform::TGV2><<<Blocks(g.nI), Threads>>>(g, c, Y, XX, a, av, xi); break;
+  case Transform::Lap: AdjK<Transform::Lap><<<Blocks(g.nI), Threads>>>(g, c, Y, XX, a, av, xi); break;
+  case Transform::TGV1G: AdjK<Transform::TGV1G><<<Blocks(g.nI), Threads>>>(g, c, Y, XX, a, av, xi); break;
   }
   Check(cudaGetLastError(), "term adjoint");
 }
@@ -1095,11 +1141,12 @@ void RunPDHG(SNUFFT const                                    &A,
   long long const nX = g.N * g.nB;              // One time point of x
   long long const nCK = A.nC() * A.nK();        // One time point of k-space, device order
   if ((long long)b.size() != s.nT) { throw std::runtime_error("GPU PDHG: one data set per time point"); }
-  bool llr = false, wave = false;
+  bool llr = false, wave = false, guided = false;
   for (auto const &t : s.terms) {
-    if (!s.tgv && (t.T == Transform::TGV1 || t.T == Transform::TGV2)) {
+    if (!s.tgv && (t.T == Transform::TGV1 || t.T == Transform::TGV2 || t.T == Transform::TGV1G)) {
       throw std::runtime_error("GPU PDHG: TGV terms need the [x; v] unknowns");
     }
+    guided = guided || t.T == Transform::TGV1G;
     if (t.P == ProxKind::LLR && t.T != Transform::Identity) { throw std::runtime_error("GPU PDHG: LLR on the image only"); }
     llr = llr || t.P == ProxKind::LLR;
     wave = wave || t.P == ProxKind::Wavelets;
@@ -1109,6 +1156,10 @@ void RunPDHG(SNUFFT const                                    &A,
   }
 
   // Step sizes σ = τ = 1/√L, L >= λmax(Kᴴ diag(W, I, ...) K) for K = [A; T_1; ...]
+  if (guided != bool(s.guide)) { throw std::runtime_error("GPU PDHG: a guide field needs a guided TGV term, and the reverse"); }
+  if (guided && (long long)s.guide->size() != 3 * g.N) {
+    throw std::runtime_error("GPU PDHG: the guide field must have 3 components per voxel");
+  }
   float const lamE = s.lambdaE > 0.f ? s.lambdaE : 1.02f * LanczosMaxD(A, g, s.lanczosIts, log);
   float       L = lamE;
   for (auto const &t : s.terms) {
@@ -1140,6 +1191,9 @@ void RunPDHG(SNUFFT const                                    &A,
     bY.emplace_back(TermRows(t.T, g.nI) * sizeof(float2));
     bY.back().zero();
   }
+  DeviceBuffer bXi(guided ? 3 * g.N * sizeof(float) : 0); // ξ of guided TGV
+  if (guided) { bXi.upload(s.guide->data(), 3 * g.N * sizeof(float)); }
+  float const *xi = guided ? bXi.as<float>() : nullptr;
   bX.zero();
   bXh.zero();
   bYd.zero();
@@ -1200,7 +1254,7 @@ void RunPDHG(SNUFFT const                                    &A,
         if (chk) { Check(cudaMemcpyAsync(bZ.as<Cxf>(), bY[ir].as<Cxf>(), g.nI * sizeof(float2), cudaMemcpyDeviceToDevice), "copy"); }
         WaveletDual(t, s, Xh, bY[ir].as<Cxf>(), st.s[ir], X, chk ? bZ.as<Cxf>() : nullptr, chk ? res + 1 + ir : nullptr);
       } else {
-        TermDual(t, s, Xh, bY[ir].as<Cxf>(), st.s[ir], X, chk ? res + 1 + ir : nullptr);
+        TermDual(t, s, Xh, bY[ir].as<Cxf>(), st.s[ir], X, chk ? res + 1 + ir : nullptr, xi);
       }
     }
     // Primal step x = x - τ Kᴴ y (G = 0), then x̂ = 2 x - x_old; x̂ holds x_old meanwhile
@@ -1212,7 +1266,7 @@ void RunPDHG(SNUFFT const                                    &A,
     }
     tm.mark(4);
     for (size_t ir = 0; ir < s.terms.size(); ir++) {
-      TermAdjoint(s.terms[ir], s, bY[ir].as<Cxf>(), X, -st.tx, -st.tv);
+      TermAdjoint(s.terms[ir], s, bY[ir].as<Cxf>(), X, -st.tx, -st.tv, xi);
     }
     tm.mark(5);
     auto const [nx2, ndx2, ndxx2] =
