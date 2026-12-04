@@ -72,11 +72,12 @@ struct Kern
 // Valid samples in device order (sorted by tile, then grid cell)
 struct Samples
 {
-  short4 const *ki;   // Nearest grid point
+  short4 const *ki;   // Stencil anchor, w = per-axis shift bits for the compact stencil
   float4 const *off;  // Offset from it (x, y, z), w = k-space weight when the weights are shared by the channels
   int const    *idx;  // sample + nSamp * trace
   int const    *brow; // Offset of the basis entries, -1 without basis
-  long long     n;
+  long long     n; // Channel stride over all samples
+  long long     first, end; // Interpolation subrange; data offsets still use the full channel stride
 };
 
 // Fused PDHG data-term dual step at the end of the interpolation (kind 0: plain output), see SNUFFT::dataDualD
@@ -107,14 +108,17 @@ __device__ inline auto CMul(float2 const a, float2 const b) -> float2
 __device__ inline auto Wrap(int const i, int const n) -> int { return i < 0 ? i + n : (i >= n ? i - n : i); }
 
 // 1D kernel weights with the checkerboard sign of the folded FFT shift: (-1)^i on tap i
-template <int FW> __device__ inline void Weights1(float const o, Kern const k, float const scale, float (&w)[FW])
+template <int FW> __device__ inline void Weights1(float const o, Kern const k, float const scale, float (&w)[FW], int const shift)
 {
   if constexpr (FW == 1) {
     w[0] = scale;
   } else {
 #pragma unroll
     for (int i = 0; i < FW; i++) {
-      float const z = ((i + k.L) - o) / k.hw;
+      // An even FW is the compact stencil of width FW (one tap fewer than the full FW + 1): use the original tap index
+      // for the weight. The checkerboard sign counts from the shifted anchor, whose parity is in the sample's base sign.
+      int const tap = (FW % 2 == 0) ? i + shift : i;
+      float const z = ((tap + k.L) - o) / k.hw;
       float const z2 = z * z;
       float const f = z2 > 1.f ? 0.f : expf(k.beta * sqrtf(1.f - z2) - 1.f);
       w[i] = (i & 1) ? -(f * scale) : (f * scale);
@@ -227,14 +231,14 @@ template <int FW, int NBT> __global__ void __launch_bounds__(256) Interp(Geo con
                                                                      int const   c,
                                                                      Dual const  d)
 {
-  long long const is = blockIdx.x * (long long)blockDim.x + threadIdx.x;
-  if (is >= smp.n) { return; }
+  long long const is = smp.first + blockIdx.x * (long long)blockDim.x + threadIdx.x;
+  if (is >= smp.end) { return; }
   short4 const ki = smp.ki[is];
   float4 const of = smp.off[is];
   float        w0[FW], w1[FW], w2[FW];
-  Weights1<FW>(of.x, k, k.scale, w0);
-  Weights1<FW>(of.y, k, 1.f, w1);
-  Weights1<FW>(of.z, k, 1.f, w2);
+  Weights1<FW>(of.x, k, k.scale, w0, ki.w & 1);
+  Weights1<FW>(of.y, k, 1.f, w1, (ki.w >> 1) & 1);
+  Weights1<FW>(of.z, k, 1.f, w2, (ki.w >> 2) & 1);
   // Parity of the first tap; the signs of the others are in the weights
   float const base = ((ki.x + ki.y + ki.z - 3 * (FW / 2)) & 1) ? -1.f : 1.f;
   int         tx[FW];
@@ -367,7 +371,7 @@ template <int FW, int NBT> __global__ void __launch_bounds__(256) SpreadGather(G
                                                                            int const b0,
                                                                            int const nb)
 {
-  constexpr int T = TileSz, H = FW / 2, P = T + 2 * H, P3 = P * P * P, T3 = T * T * T;
+  constexpr int T = TileSz, H = FW / 2, P = T + FW - 1, P3 = P * P * P, T3 = T * T * T;
   __shared__ short  scell[MaxBin]; // Cell of the sample inside the tile
   __shared__ char   scx[MaxBin];   // Its x
   __shared__ float  sw[MaxBin][3 * FW];
@@ -386,17 +390,17 @@ template <int FW, int NBT> __global__ void __launch_bounds__(256) SpreadGather(G
     scell[i] = short(((ki.z - bin.z0) * T + (ki.y - bin.y0)) * T + (ki.x - bin.x0));
     scx[i] = char(ki.x - bin.x0);
     float w[FW];
-    Weights1<FW>(of.x, k, k.scale, w);
+    Weights1<FW>(of.x, k, k.scale, w, ki.w & 1);
 #pragma unroll
     for (int d = 0; d < FW; d++) {
       sw[i][d] = w[d];
     }
-    Weights1<FW>(of.y, k, 1.f, w);
+    Weights1<FW>(of.y, k, 1.f, w, (ki.w >> 1) & 1);
 #pragma unroll
     for (int d = 0; d < FW; d++) {
       sw[i][FW + d] = w[d];
     }
-    Weights1<FW>(of.z, k, 1.f, w);
+    Weights1<FW>(of.z, k, 1.f, w, (ki.w >> 2) & 1);
 #pragma unroll
     for (int d = 0; d < FW; d++) {
       sw[i][2 * FW + d] = w[d];
@@ -605,6 +609,8 @@ struct SNUFFT::Impl
   DBuf<float2> maps, basis, ws, yk, xin, xout, kfull;
   DBuf<float>  apo;
   long long    nValid = 0;
+  long long    nCompact = 0; // Compact samples and their bins are first in device order
+  unsigned     compactBins = 0;
   float        bscale = 1.f;
   bool         weighted = false;
   cufftHandle  plan;
@@ -615,7 +621,7 @@ struct SNUFFT::Impl
   Impl(SNUFFTSetup const &s);
   ~Impl() { cufftDestroy(plan); }
 
-  auto samples() const -> Samples { return Samples{ki.p, off.p, idx.p, brow.p, nValid}; }
+  auto samples() const -> Samples { return Samples{ki.p, off.p, idx.p, brow.p, nValid, 0, nValid}; }
   void interp(int const c, bool const weightedOut, float2 *out, bool const toFull, Dual const d = {}) const;
   void hostBuffers(); // The staging vectors of the host-pointer interface, allocated when first used
   void spread(int const c, float2 const *in, bool const fromFull) const;
@@ -669,6 +675,11 @@ SNUFFT::Impl::Impl(SNUFFTSetup const &s)
   std::vector<int64_t> key(nST);
   valid.reserve(nST);
   long long const gsz[3] = {s.gx, s.gy, s.gz};
+  int64_t const ntx = (s.gx + TileSz - 1) / TileSz, nty = (s.gy + TileSz - 1) / TileSz;
+  int64_t const tiles = ntx * nty * ((s.gz + TileSz - 1) / TileSz);
+  // Even widths: the full stencil has kW + 1 taps per axis, but an axis has only kW taps inside the kernel support
+  // unless the sample is on the grid. Compact samples get a kW³ stencil.
+  bool const compactable = !s.tophat && FW == s.kW + 1;
   for (long long ist = 0; ist < nST; ist++) {
     float const *p = s.coords + 3 * ist;
     bool         ok = true;
@@ -680,13 +691,33 @@ SNUFFT::Impl::Impl(SNUFFTSetup const &s)
       if (kr[d] < 0.f || kr[d] >= float(gsz[d])) { ok = false; }
     }
     if (!ok) { continue; }
-    int const ix = int(kr[0]), iy = int(kr[1]), iz = int(kr[2]);
-    hki[ist] = make_short4(short(ix), short(iy), short(iz), 0);
+    // The support is closed: the endpoints at +/-kW/2 are nonzero, so a sample on the grid on an axis needs all kW + 1
+    // taps. Off the grid by |o|, the far tap is at |z| = 1 + 2|o|/kW. Requiring |o| > CompactMargin puts it outside the
+    // support far beyond float rounding (|z| >= 1 + 2.5e-5 for kW = 8), so the dropped tap is exactly zero in Weights1.
+    // Samples within the margin keep the full stencil, which is always exact.
+    constexpr float CompactMargin = 1.e-4f;
+    auto const      off = [](float o) { return std::abs(o) > CompactMargin; };
+    bool const      compact = compactable && off(ko[0]) && off(ko[1]) && off(ko[2]);
+    int anchor[3] = {int(kr[0]), int(kr[1]), int(kr[2])};
+    int shift = 0;
+    if (compact) {
+      ++nCompact;
+      for (int d = 0; d < 3; ++d) {
+        if (ko[d] > 0.f) {
+          shift |= 1 << d;
+          // The compact support starts one tap later on this axis. Wrapping
+          // the anchor preserves the folded FFT sign because the grid is even.
+          if (++anchor[d] == gsz[d]) { anchor[d] = 0; }
+        }
+      }
+    }
+    int const ix = anchor[0], iy = anchor[1], iz = anchor[2];
+    hki[ist] = make_short4(short(ix), short(iy), short(iz), short(shift));
     hoff[ist] = make_float4(ko[0], ko[1], ko[2], 1.f);
-    // Sort key: tile, then the cell inside it
+    // Group by stencil width, then tile and cell. Every bin has a single stencil shape.
     int64_t const T = TileSz;
-    int64_t const tile = (ix / T) + ((s.gx + T - 1) / T) * ((iy / T) + ((s.gy + T - 1) / T) * int64_t(iz / T));
-    key[ist] = tile * 512 + ((iz % T) * T + (iy % T)) * T + (ix % T);
+    int64_t const tile = ix / T + ntx * (iy / T + nty * (iz / T));
+    key[ist] = ((compact ? 0 : tiles) + tile) * 512 + ((iz % T) * T + (iy % T)) * T + (ix % T);
     valid.push_back(int(ist));
   }
   nValid = valid.size();
@@ -725,13 +756,14 @@ SNUFFT::Impl::Impl(SNUFFTSetup const &s)
   }
   { // Bins: runs of samples in the same tile, at most MaxBin each
     std::vector<Bin> hb;
-    int64_t const    ntx = (s.gx + TileSz - 1) / TileSz, nty = (s.gy + TileSz - 1) / TileSz;
     for (long long iv = 0; iv < nValid;) {
-      int64_t const tile = key[valid[iv]] / 512;
+      int64_t const group = key[valid[iv]] / 512;
+      int64_t const tile = iv < nCompact ? group : group - tiles;
       long long     end = iv;
-      while (end < nValid && key[valid[end]] / 512 == tile && end - iv < MaxBin) {
+      while (end < nValid && key[valid[end]] / 512 == group && end - iv < MaxBin) {
         end++;
       }
+      if (iv < nCompact) { ++compactBins; }
       hb.push_back(Bin{int(TileSz * (tile % ntx)), int(TileSz * ((tile / ntx) % nty)), int(TileSz * (tile / (ntx * nty))),
                        int(iv), int(end - iv)});
       iv = end;
@@ -778,8 +810,21 @@ void SNUFFT::Impl::hostBuffers()
 
 void SNUFFT::Impl::interp(int const c, bool const weightedOut, float2 *out, bool const toFull, Dual const d) const
 {
-  auto const smp = samples();
-  auto const nb = Blocks(nValid);
+  auto smp = samples();
+  if (nCompact > 0) {
+    smp.end = nCompact;
+    auto const nbc = Blocks(nCompact);
+    switch (FW) {
+    case 5: LaunchInterp<4>(nbc, geo, kern, smp, ws.p, basis.p, bscale, wch.p, weightedOut, out, toFull, c, d); break;
+    case 7: LaunchInterp<6>(nbc, geo, kern, smp, ws.p, basis.p, bscale, wch.p, weightedOut, out, toFull, c, d); break;
+    case 9: LaunchInterp<8>(nbc, geo, kern, smp, ws.p, basis.p, bscale, wch.p, weightedOut, out, toFull, c, d); break;
+    }
+    Check(cudaGetLastError(), "compact interp");
+  }
+  if (nValid == nCompact) { return; }
+  smp.first = nCompact;
+  smp.end = nValid;
+  auto const nb = Blocks(nValid - nCompact);
   switch (FW) {
   case 1: LaunchInterp<1>(nb, geo, kern, smp, ws.p, basis.p, bscale, wch.p, weightedOut, out, toFull, c, d); break;
   case 5: LaunchInterp<5>(nb, geo, kern, smp, ws.p, basis.p, bscale, wch.p, weightedOut, out, toFull, c, d); break;
@@ -793,12 +838,21 @@ void SNUFFT::Impl::spread(int const c, float2 const *in, bool const fromFull) co
 {
   Check(cudaMemsetAsync(ws.p, 0, ws.bytes()), "memset");
   auto const     smp = samples();
-  unsigned const nBins = bins.n;
+  if (compactBins > 0) {
+    switch (FW) {
+    case 5: LaunchSpread<4>(geo.nB, compactBins, geo, kern, smp, bins.p, in, fromFull, basis.p, bscale, ws.p, c); break;
+    case 7: LaunchSpread<6>(geo.nB, compactBins, geo, kern, smp, bins.p, in, fromFull, basis.p, bscale, ws.p, c); break;
+    case 9: LaunchSpread<8>(geo.nB, compactBins, geo, kern, smp, bins.p, in, fromFull, basis.p, bscale, ws.p, c); break;
+    }
+  }
+  if (compactBins == bins.n) { return; }
+  unsigned const nBins = bins.n - compactBins;
+  auto const fullBins = bins.p + compactBins;
   switch (FW) {
-  case 1: LaunchSpread<1>(geo.nB, nBins, geo, kern, smp, bins.p, in, fromFull, basis.p, bscale, ws.p, c); break;
-  case 5: LaunchSpread<5>(geo.nB, nBins, geo, kern, smp, bins.p, in, fromFull, basis.p, bscale, ws.p, c); break;
-  case 7: LaunchSpread<7>(geo.nB, nBins, geo, kern, smp, bins.p, in, fromFull, basis.p, bscale, ws.p, c); break;
-  case 9: LaunchSpread<9>(geo.nB, nBins, geo, kern, smp, bins.p, in, fromFull, basis.p, bscale, ws.p, c); break;
+  case 1: LaunchSpread<1>(geo.nB, nBins, geo, kern, smp, fullBins, in, fromFull, basis.p, bscale, ws.p, c); break;
+  case 5: LaunchSpread<5>(geo.nB, nBins, geo, kern, smp, fullBins, in, fromFull, basis.p, bscale, ws.p, c); break;
+  case 7: LaunchSpread<7>(geo.nB, nBins, geo, kern, smp, fullBins, in, fromFull, basis.p, bscale, ws.p, c); break;
+  case 9: LaunchSpread<9>(geo.nB, nBins, geo, kern, smp, fullBins, in, fromFull, basis.p, bscale, ws.p, c); break;
   }
 }
 
