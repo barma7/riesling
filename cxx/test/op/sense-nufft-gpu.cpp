@@ -42,6 +42,21 @@ TEST_CASE("SENSENUFFTGPU", "[op][gpu]")
   for (Index id = 0; id < 3; id++) {
     points.chip<0>(id) = points.chip<0>(id) * (0.45f * matrix[id]);
   }
+  // Mixed stencils in one device sort (compact for even widths): exact/partial grid alignment, half cells, offsets just
+  // inside and outside the compact margin, and all shift parities beside the periodic boundary on the nominal grid.
+  if (kW > 0) {
+    for (int j = 0; j < 8; ++j) {
+      for (int d = 0; d < 3; ++d) {
+        points(d, j, 0) = (j & (1 << d)) ? (matrix[d] / 2.f - 0.75f) : (-matrix[d] / 2.f - 0.25f);
+      }
+    }
+    for (int d = 0; d < 3; ++d) { points(d, 8, 0) = 0.f; }
+    points(2, 9, 0) = 0.f;
+    points(0, 10, 0) = std::nextafter(-matrix[0] / 2.f, 0.f);
+    points(1, 10, 0) = 0.5f;
+    points(0, 11, 0) = 5.e-5f;  // Within the margin: full stencil (at osamp 1)
+    points(0, 12, 0) = -2.e-4f; // Outside it: compact
+  }
   points(0, 3, 2) = std::numeric_limits<float>::quiet_NaN(); // Ignored by both
   TrajectoryN<3> const traj(points, matrix);
   Basis                basis(nB, 1, nT);
