@@ -6,9 +6,10 @@ Faster and leaner regularized reconstructions, an optional GPU path, and fixes t
 sizes. Background and references: `docs/design.rst`.
 
 - Speed, same results: optional CPU-specific builds (`bootstrap.sh -a native`); load-balanced and vectorized 3D
-  gridding (also more accurate at the k-space centre); a fused SENSE + NUFFT operator without the channel-image
-  temporary; one-pass kernels for the SENSE adjoint, the TV/TGV gradients and the isotropic L2 prox; ADMM vector
-  operations on all threads, its work vectors allocated once, faster norms.
+  gridding (also more accurate at the k-space centre) that skips the kernel taps that are zero for samples off the
+  grid; a fused SENSE + NUFFT operator without the channel-image temporary; one-pass kernels for the SENSE adjoint,
+  the TV/TGV gradients and the isotropic L2 prox; ADMM vector operations on all threads, its work vectors allocated
+  once, faster norms.
 - ADMM: the x-update now uses CG on the normal equations by default (`--admm-inner=lsmr` for the previous solver): less
   memory, no extra operator pass for the warm start. Inner iterations `--max-its0` / `--max-its1` default to 12 (were
   64). The residual-balancing tolerance `--mu` defaults to 10 (was 1.2).

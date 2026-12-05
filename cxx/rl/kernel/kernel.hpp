@@ -28,6 +28,19 @@ template <int W> struct FixedSize<3, W>
 
 template <typename T, int ND, int SZ> using FixedTensor = Eigen::TensorFixedSize<T, typename FixedSize<ND, SZ>::T>;
 
+/*
+ * The loops over the taps of an axis must stay scalar. In a file compiled with -ffast-math the compiler may vectorize
+ * them with the C library's vector exp, which is several ulp less accurate than the scalar one: at width 4 the centre
+ * tap changes by 4e-7 and the kernel scale by 1e-6, depending on how the surrounding code was inlined.
+ */
+#if defined(__GNUC__) && !defined(__clang__) && __GNUC__ >= 14
+#define RL_KERNEL_NOVECTOR _Pragma("GCC novector")
+#elif defined(__clang__)
+#define RL_KERNEL_NOVECTOR _Pragma("clang loop vectorize(disable)")
+#else
+#define RL_KERNEL_NOVECTOR
+#endif
+
 namespace {
 template <typename Func> inline auto K(Func const f, float const p) -> FixedTensor<float, 1, Func::FullWidth>
 {
@@ -35,6 +48,7 @@ template <typename Func> inline auto K(Func const f, float const p) -> FixedTens
   constexpr float L = 0.5f - Func::FullWidth / 2.f;
 
   FixedTensor<float, 1, Func::FullWidth> k;
+  RL_KERNEL_NOVECTOR
   for (Index ii = 0; ii < Func::FullWidth; ii++) {
     k[ii] = f(((ii + L) - p) / HW);
   }
@@ -47,6 +61,7 @@ template <typename Func> inline auto KS(Func const f, float const p, float const
   constexpr float L = 0.5f - Func::FullWidth / 2.f;
 
   FixedTensor<float, 1, Func::FullWidth> k;
+  RL_KERNEL_NOVECTOR
   for (Index ii = 0; ii < Func::FullWidth; ii++) {
     k[ii] = f(((ii + L) - p) / HW) * s;
   }
@@ -103,6 +118,41 @@ template <int ND, typename Func> struct Kernel
       }
       return k;
     }
+  }
+
+  /*
+   * The same weights in separable form, for gridding: weight = k[0][i0] * k[1][i1] * ..., with i_d in [lo[d], hi[d]).
+   *
+   * A kernel of even width W is evaluated on W + 1 taps, so that a sample on the grid gets both end taps (|z| = 1). A
+   * sample off the grid on an axis has one end tap outside the support, where the weight is exactly zero, and with it a
+   * whole plane of the (W + 1)^ND stencil. [lo, hi) leaves out the end taps of each axis whose weight is exactly zero
+   * (tested on the values, whatever the kernel), so a loop over it adds what a loop over all taps adds, in the same
+   * order: for almost every sample of a non-Cartesian trajectory W^ND taps instead of (W + 1)^ND.
+   */
+  struct Taps
+  {
+    float k[ND][FullWidth];
+    int   lo[ND], hi[ND];
+  };
+
+  inline auto taps(Point const p) const -> Taps
+  {
+    Taps t;
+    for (int d = 0; d < ND; d++) {
+      auto const kd = d == 0 ? KS<Func>(f, p[0], scale) : K<Func>(f, p[d]);
+      for (int ii = 0; ii < FullWidth; ii++) {
+        t.k[d][ii] = kd[ii];
+      }
+      t.lo[d] = 0;
+      t.hi[d] = FullWidth;
+      while (t.hi[d] - t.lo[d] > 1 && t.k[d][t.lo[d]] == 0.f) {
+        t.lo[d]++;
+      }
+      while (t.hi[d] - t.lo[d] > 1 && t.k[d][t.hi[d] - 1] == 0.f) {
+        t.hi[d]--;
+      }
+    }
+    return t;
   }
 };
 

@@ -97,7 +97,7 @@ Grid<ND, KF, SG>::forwardTask(std::atomic<size_t> &next, float const s, CxNCMap<
         GridT::Load<SGFW, true>(corner, x, sg.data());
       }
       for (auto const &m : list.coords) {
-        typename KType::Tensor const k = kernel(m.offset) * s;
+        auto const k = kernel.taps(m.offset);
         if (basis) {
           Cx const *const bp = basis->entries(m.sample, m.trace);
           bool            dense = true;
@@ -106,7 +106,7 @@ Grid<ND, KF, SG>::forwardTask(std::atomic<size_t> &next, float const s, CxNCMap<
             dense = dense && (b[ib] != Cx(0));
           }
           if (dense) {
-            GridT::Gather<FW, SGFW>(m.cart, k, sg.data(), nBC, 0, nBC, acc.data());
+            GridT::Gather<FW, SGFW>(m.cart, k, s, sg.data(), nBC, 0, nBC, acc.data());
             for (Index ic = 0; ic < nC; ic++) {
               Cx sum = 0.f;
               for (Index ib = 0; ib < nB; ib++) {
@@ -117,14 +117,14 @@ Grid<ND, KF, SG>::forwardTask(std::atomic<size_t> &next, float const s, CxNCMap<
           } else {
             for (Index ib = 0; ib < nB; ib++) {
               if (b[ib] == Cx(0)) { continue; }
-              GridT::Gather<FW, SGFW>(m.cart, k, sg.data(), nBC, nC * ib, nC, acc.data());
+              GridT::Gather<FW, SGFW>(m.cart, k, s, sg.data(), nBC, nC * ib, nC, acc.data());
               for (Index ic = 0; ic < nC; ic++) {
                 y(ic, m.sample, m.trace) += acc[ic] * b[ib];
               }
             }
           }
         } else {
-          GridT::Gather<FW, SGFW>(m.cart, k, sg.data(), nBC, 0, nC, acc.data());
+          GridT::Gather<FW, SGFW>(m.cart, k, s, sg.data(), nBC, 0, nC, acc.data());
           for (Index ic = 0; ic < nC; ic++) {
             y(ic, m.sample, m.trace) += acc[ic];
           }
@@ -182,7 +182,7 @@ void Grid<ND, KF, SG>::adjointTask(std::atomic<size_t> &next, float const s, Cx3
       auto const &list = gridLists[is];
       std::fill(sg.begin(), sg.end(), Cx(0.f));
       for (auto const &m : list.coords) {
-        typename KType::Tensor const k = kernel(m.offset) * s;
+        auto const k = kernel.taps(m.offset);
         if (basis) {
           Cx const *const bp = basis->entries(m.sample, m.trace);
           bool            dense = true;
@@ -196,21 +196,21 @@ void Grid<ND, KF, SG>::adjointTask(std::atomic<size_t> &next, float const s, Cx3
                 v[ic + nC * ib] = b[ib] * y(ic, m.sample, m.trace);
               }
             }
-            GridT::Scatter<FW, SGFW>(m.cart, k, v.data(), nBC, 0, nBC, sg.data());
+            GridT::Scatter<FW, SGFW>(m.cart, k, s, v.data(), nBC, 0, nBC, sg.data());
           } else {
             for (Index ib = 0; ib < nB; ib++) {
               if (b[ib] == Cx(0)) { continue; }
               for (Index ic = 0; ic < nC; ic++) {
                 v[ic] = b[ib] * y(ic, m.sample, m.trace);
               }
-              GridT::Scatter<FW, SGFW>(m.cart, k, v.data(), nBC, nC * ib, nC, sg.data());
+              GridT::Scatter<FW, SGFW>(m.cart, k, s, v.data(), nBC, nC * ib, nC, sg.data());
             }
           }
         } else {
           for (Index ic = 0; ic < nC; ic++) {
             v[ic] = y(ic, m.sample, m.trace);
           }
-          GridT::Scatter<FW, SGFW>(m.cart, k, v.data(), nBC, 0, nC, sg.data());
+          GridT::Scatter<FW, SGFW>(m.cart, k, s, v.data(), nBC, 0, nC, sg.data());
         }
       }
       auto const corner = SubgridCorner<ND, SGSZ, FW>(list.corner);

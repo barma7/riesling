@@ -15,6 +15,9 @@
  * The basis is applied once per sample (forward: after the kernel sum, adjoint: before it).
  * Basis vectors that are zero for a sample are skipped, as in GFunc, so sparse bases
  * (e.g. time frames, one non-zero entry per trace) do not pay for the zero entries.
+ *
+ * The kernel comes as its three 1D factors with the taps of each axis that can be non-zero (Kernel::taps): for a sample
+ * off the grid that is W of the W + 1 taps per axis, so W^3 taps are visited instead of (W + 1)^3.
  */
 namespace rl::GridT {
 
@@ -68,10 +71,11 @@ inline void Store(std::vector<std::mutex> &m, Eigen::Array<int16_t, 3, 1> const 
   }
 }
 
-// acc[j] = sum over kernel taps of k * sg[tap][off + j], j < len
-template <int FW, int SGFW>
+// acc[j] = sum over kernel taps of s * k * sg[tap][off + j], j < len
+template <int FW, int SGFW, typename KT>
 inline void Gather(Eigen::Array<int16_t, 3, 1> const c,
-                   FixedTensor<float, 3, FW> const  &k,
+                   KT const                         &k,
+                   float const                       s,
                    Cx const                         *sg,
                    Index const                       nBC,
                    Index const                       off,
@@ -83,13 +87,14 @@ inline void Gather(Eigen::Array<int16_t, 3, 1> const c,
   for (Index j = 0; j < n2; j++) {
     a[j] = 0.f;
   }
-  for (Index iz = 0; iz < FW; iz++) {
+  for (Index iz = k.lo[2]; iz < k.hi[2]; iz++) {
     Index const iiz = iz + c[2] - FW / 2;
-    for (Index iy = 0; iy < FW; iy++) {
+    for (Index iy = k.lo[1]; iy < k.hi[1]; iy++) {
       Index const iiy = iy + c[1] - FW / 2;
+      float const k12 = k.k[1][iy] * k.k[2][iz];
       Cx const   *row = sg + Point<SGFW>(c[0] - FW / 2, iiy, iiz) * nBC + off;
-      for (Index ix = 0; ix < FW; ix++) {
-        float const                w = k(ix, iy, iz);
+      for (Index ix = k.lo[0]; ix < k.hi[0]; ix++) {
+        float const                w = k.k[0][ix] * k12 * s;
         float const *__restrict p = reinterpret_cast<float const *>(row + ix * nBC);
         for (Index j = 0; j < n2; j++) {
           a[j] += w * p[j];
@@ -99,10 +104,11 @@ inline void Gather(Eigen::Array<int16_t, 3, 1> const c,
   }
 }
 
-// sg[tap][off + j] += k * v[j], j < len
-template <int FW, int SGFW>
+// sg[tap][off + j] += s * k * v[j], j < len
+template <int FW, int SGFW, typename KT>
 inline void Scatter(Eigen::Array<int16_t, 3, 1> const c,
-                    FixedTensor<float, 3, FW> const  &k,
+                    KT const                         &k,
+                    float const                       s,
                     Cx const                         *v,
                     Index const                       nBC,
                     Index const                       off,
@@ -111,13 +117,14 @@ inline void Scatter(Eigen::Array<int16_t, 3, 1> const c,
 {
   float const *__restrict vv = reinterpret_cast<float const *>(v);
   Index const n2 = 2 * len;
-  for (Index iz = 0; iz < FW; iz++) {
+  for (Index iz = k.lo[2]; iz < k.hi[2]; iz++) {
     Index const iiz = iz + c[2] - FW / 2;
-    for (Index iy = 0; iy < FW; iy++) {
+    for (Index iy = k.lo[1]; iy < k.hi[1]; iy++) {
       Index const iiy = iy + c[1] - FW / 2;
+      float const k12 = k.k[1][iy] * k.k[2][iz];
       Cx         *row = sg + Point<SGFW>(c[0] - FW / 2, iiy, iiz) * nBC + off;
-      for (Index ix = 0; ix < FW; ix++) {
-        float const          w = k(ix, iy, iz);
+      for (Index ix = k.lo[0]; ix < k.hi[0]; ix++) {
+        float const          w = k.k[0][ix] * k12 * s;
         float *__restrict p = reinterpret_cast<float *>(row + ix * nBC);
         for (Index j = 0; j < n2; j++) {
           p[j] += w * vv[j];

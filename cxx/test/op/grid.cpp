@@ -4,8 +4,13 @@
 #include "rl/tensors.hpp"
 
 #include <catch2/catch_approx.hpp>
+#include <catch2/catch_template_test_macros.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
+
+#include <cfenv>
+#include <cmath>
+#include <vector>
 
 using namespace rl;
 using namespace Catch;
@@ -190,4 +195,139 @@ TEST_CASE("GridB", "[op]")
   Cx3 nc2 = grid->forward(cart);
   INFO("NC\n" << nc2);
   CHECK(Norm<false>(nc2 - noncart) == Approx(0.f).margin(1e-2f));
+}
+
+/*
+ * The gridding skips the end taps of each axis whose kernel weight is exactly zero (Kernel::taps): the far tap of an
+ * even-width kernel for a sample off the grid on that axis. Against sums over all taps of the full kernel tensor, for
+ * samples on the grid on three, two, one and no axes, half a cell and a float's rounding away from a grid point, and
+ * at the edges of the grid (wrapped taps).
+ */
+TEMPLATE_TEST_CASE("Grid3-Zero-Taps", "[op]", (ExpSemi<4>), (ExpSemi<6>), (ExpSemi<8>), (TopHat<1>))
+{
+  using KF = TestType;
+  constexpr int FW = KF::FullWidth;
+  Threads::SetGlobalThreadCount(GENERATE(1, 4));
+  Index const M = 16, nC = 2, nB = 2;
+
+  // Every combination of these offsets on the three axes, around grid points in the middle and at both edges
+  std::vector<float> const offs{0.f, 0.5f, -0.5f, 0.25f, -0.25f, 2.e-6f, -2.e-6f, 0.4999f};
+  Index const              nO = offs.size(), nS = nO * nO * nO, nT = 2;
+  float const              centres[5] = {0.f, -8.f, 7.f, 3.f, -5.f};
+  Re3                      points(3, nS, nT);
+  points.setRandom();
+  points = points * (0.5f * M); // Trace 1: anywhere on the grid
+  for (Index i2 = 0, is = 0; i2 < nO; i2++) {
+    for (Index i1 = 0; i1 < nO; i1++) {
+      for (Index i0 = 0; i0 < nO; i0++, is++) {
+        points(0, is, 0) = centres[is % 5] + offs[i0];
+        points(1, is, 0) = centres[(is / 5) % 5] + offs[i1];
+        points(2, is, 0) = centres[(is / 25) % 5] + offs[i2];
+      }
+    }
+  }
+  TrajectoryN<3> const traj(points, Sz3{M, M, M});
+  Basis                basis(nB, 1, nT);
+  basis.B.setRandom();
+  auto grid = TOps::Grid<3, KF>::Make(GridOpts<3>{.osamp = 1.f}, traj, nC, &basis);
+  REQUIRE(grid->ishape == Sz5{M, M, M, nB, nC});
+
+  Cx5 x(grid->ishape);
+  Cx3 y(grid->oshape);
+  x.setRandom();
+  y.setRandom();
+  Cx3 const ax = grid->forward(x);
+  Cx5 const ahy = grid->adjoint(y);
+
+  // Reference: all FW^3 taps of the full tensor, sample placement as Trajectory::toCoordLists
+  std::fesetround(FE_TONEAREST);
+  Eigen::Tensor<std::complex<double>, 3> axRef(grid->oshape);
+  Eigen::Tensor<std::complex<double>, 5> ahyRef(grid->ishape);
+  Re2                                    axAbs(nS, nT); // Sum of |terms| of a sample, the size its error is judged by
+  axRef.setZero();
+  ahyRef.setZero();
+  axAbs.setZero();
+  Index nValid = 0, nSkipping = 0, nFull = 0, wrongCount = 0, droppedNonZero = 0;
+  double worstWeight = 0.;
+  for (Index it = 0; it < nT; it++) {
+    for (Index is = 0; is < nS; is++) {
+      Eigen::Array3f const pt = traj.point(is, it).array(); // NaN if the trajectory discarded it (outside the matrix)
+      Eigen::Array3f       k, ki;
+      for (Index d = 0; d < 3; d++) {
+        k[d] = pt[d] + M / 2.f;
+        ki[d] = std::nearbyint(k[d]);
+      }
+      if ((pt != pt).any() || (ki < 0.f).any() || (ki >= (float)M).any()) { continue; } // Ignored by the operator
+      nValid++;
+      Eigen::Vector3f const off = (k - ki).matrix();
+      auto const            kt = grid->kernel(off);
+      auto const            taps = grid->kernel.taps(off);
+      Index                 kept = 1;
+      for (Index d = 0; d < 3; d++) {
+        kept *= taps.hi[d] - taps.lo[d];
+        // An even width is evaluated on W + 1 taps, and needs all of them only on the grid
+        Index const expected = (FW == KF::Width + 1 && off[d] != 0.f) ? KF::Width : FW;
+        if (taps.hi[d] - taps.lo[d] != expected) { wrongCount++; }
+      }
+      if (kept < FW * FW * FW) { nSkipping++; }
+      if (kept == FW * FW * FW) { nFull++; }
+      for (Index i2 = 0; i2 < FW; i2++) {
+        for (Index i1 = 0; i1 < FW; i1++) {
+          for (Index i0 = 0; i0 < FW; i0++) {
+            float const w = kt(i0, i1, i2);
+            bool const  in = i0 >= taps.lo[0] && i0 < taps.hi[0] && i1 >= taps.lo[1] && i1 < taps.hi[1] && i2 >= taps.lo[2] &&
+                            i2 < taps.hi[2];
+            if (in) {
+              worstWeight = std::max(worstWeight, std::abs((double)taps.k[0][i0] * taps.k[1][i1] * taps.k[2][i2] - w) / kt(FW / 2, FW / 2, FW / 2));
+            } else if (w != 0.f) {
+              droppedNonZero++;
+            }
+            Index const g0 = Wrap<Index>((Index)ki[0] + i0 - FW / 2, M), g1 = Wrap<Index>((Index)ki[1] + i1 - FW / 2, M),
+                        g2 = Wrap<Index>((Index)ki[2] + i2 - FW / 2, M);
+            for (Index ib = 0; ib < nB; ib++) {
+              std::complex<double> const b = basis.entry(ib, is, it);
+              for (Index ic = 0; ic < nC; ic++) {
+                std::complex<double> const t = (double)w * b * std::complex<double>(x(g0, g1, g2, ib, ic));
+                axRef(ic, is, it) += t;
+                axAbs(is, it) += std::abs(t);
+                ahyRef(g0, g1, g2, ib, ic) += (double)w * std::conj(b) * std::complex<double>(y(ic, is, it));
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  CHECK(nValid > nS / 2);
+  CHECK(wrongCount == 0);
+  CHECK(droppedNonZero == 0); // Only exact zeros are left out
+  CHECK(worstWeight < 1.e-6);  // The separable weights are the tensor's
+  if (FW > 1) {
+    CHECK(nSkipping > nS / 2); // Both kinds of sample are in the test
+    CHECK(nFull >= 1);
+  }
+
+  // Forward, sample by sample: a missing plane of taps of one sample must not hide among the others
+  double worst = 0.;
+  for (Index it = 0; it < nT; it++) {
+    for (Index is = 0; is < nS; is++) {
+      if (axAbs(is, it) == 0.f) { // Ignored samples stay zero
+        for (Index ic = 0; ic < nC; ic++) {
+          if (ax(ic, is, it) != Cx(0.f)) { worst = 1.; }
+        }
+        continue;
+      }
+      for (Index ic = 0; ic < nC; ic++) {
+        worst = std::max(worst, std::abs(std::complex<double>(ax(ic, is, it)) - axRef(ic, is, it)) / axAbs(is, it));
+      }
+    }
+  }
+  CHECK(worst < 2.e-6);
+  // Adjoint, grid point by grid point against the largest value
+  double worstAdj = 0., maxAdj = 0.;
+  for (Index ii = 0; ii < ahy.size(); ii++) {
+    worstAdj = std::max(worstAdj, std::abs(std::complex<double>(ahy.data()[ii]) - ahyRef.data()[ii]));
+    maxAdj = std::max(maxAdj, std::abs(ahyRef.data()[ii]));
+  }
+  CHECK(worstAdj / maxAdj < 2.e-6);
 }
