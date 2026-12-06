@@ -19,6 +19,8 @@ sizes. Background and references: `docs/design.rst`.
   1-channel data also run on the GPU (the NUFFT with one map of ones, as the CPU's 1-channel operator; no SENSE).
   The gridding adjoint spreads several coils per pass when the device has room for their grids (up to 6 images =
   coils x basis images per pass): the same result, about a third less spreading time with 3 basis images.
+  `--pdhg --gpu` uploads the k-space data before it allocates its vectors: the upload's temporary copy no longer
+  comes on top of them, so more channels fit a device that the memory check had passed.
 - PDHG: step sizes from the estimated eigenvalue of the encoding operator and the regularizers' norm bounds (`riesling
   eig` is no longer needed); `--pdhg-weighted` (ADMM's objective); `--pdhg-ratio` and `--pdhg-auto-ratio` for the
   primal/dual step ratio; per-term step sizes `--pdhg-term-steps` and a residual stopping test `--pdhg-check` (GPU).

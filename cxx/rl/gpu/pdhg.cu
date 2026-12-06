@@ -1183,8 +1183,13 @@ void RunPDHG(SNUFFT const                                    &A,
                              " are free. Solving the time points one at a time (--split-time), a smaller basis or fewer "
                              "regularizer terms need less.");
   }
+  // The data first: toDeviceOrder stages the full k-space on the device, which must not come on top of all the vectors
+  DeviceBuffer bB(s.nT * nCK * sizeof(float2));
+  for (int64_t t = 0; t < s.nT; t++) {
+    A.toDeviceOrder(b[t], bB.as<Cxf>() + t * nCK);
+  }
   DeviceBuffer bX(nP * sizeof(float2)), bXh(nP * sizeof(float2));
-  DeviceBuffer bYd(s.nT * nCK * sizeof(float2)), bB(s.nT * nCK * sizeof(float2));
+  DeviceBuffer bYd(s.nT * nCK * sizeof(float2));
   // Second dual buffer: LLR writes its result there (the patches overlap); wavelets keep the old dual there for the residual
   DeviceBuffer bZ((llr || (wave && s.checkEvery > 0)) ? g.nI * sizeof(float2) : 0);
   std::vector<DeviceBuffer> bY;
@@ -1198,9 +1203,6 @@ void RunPDHG(SNUFFT const                                    &A,
   bX.zero();
   bXh.zero();
   bYd.zero();
-  for (int64_t t = 0; t < s.nT; t++) {
-    A.toDeviceOrder(b[t], bB.as<Cxf>() + t * nCK);
-  }
   {
     size_t const before = A.deviceBytes();
     int const    cb = A.setCoilBatch(0, size_t(256) << 20);
