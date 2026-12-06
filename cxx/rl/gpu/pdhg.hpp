@@ -75,6 +75,21 @@ struct PDHGSetup
    * the forward difference x[n + e_d] - x[n] of Transform::Grad. |D| <= 1, so the norm bounds of TGV1 hold.
    */
   std::shared_ptr<std::vector<float> const> guide;
+  /* Coil sketching (RunPDHGSketch in pdhg.cu): sketchCoils > 0 estimates the gradient of the data term with that many
+   * channels, the first sketchFixed of the data's (< 0: sketchCoils - 1) and random ±1 combinations of the others, around
+   * the gradient with all channels taken every sketchIts iterations. Same problem, same solution; data term WLS only.
+   * The data dual is then kept in the image domain (no k-space vectors on the device); sketchIts = 1 is the plain
+   * iteration in that form. Residuals and stopping at the all-channel iterations only.
+   */
+  int      sketchCoils = 0;
+  int      sketchFixed = -1;
+  int64_t  sketchIts = 20;
+  int64_t  sketchUntil = 0;      // Sketches during the first so many iterations only, all channels after (0: throughout)
+  int64_t  sketchDraw = 0;       // A new sketch every so many iterations (0: after each all-channel iteration)
+  bool     sketchNorm = true;    // Sketched maps scaled per voxel to the root-sum-of-squares of all the maps
+  unsigned sketchSeed = 1;
+  int      sketchEig = 1;        // Sketches whose λmax(A_SᴴWA_S) is estimated for the step sizes (the largest counts)
+  bool     sketchGap = false;    // Diagnosis: also log λmax(AᴴWA - 2 A_SᴴWA_S) and λmax(AᴴWA - A_SᴴWA_S) of those sketches
 };
 
 struct PDHGStatus

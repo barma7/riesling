@@ -90,6 +90,24 @@ PDHGArgs::PDHGArgs(args::Subparser &parser)
               {"pdhg-auto-ratio"})
   , termSteps(parser, "T", "PDHG: per-term step sizes (Pock & Chambolle 2011) instead of one σ and τ; GPU only",
               {"pdhg-term-steps"})
+  , sketch(parser, "C", "PDHG: coil sketching, the data term's gradient from C channels (the first C-1 of the data and a "
+                        "random combination of the others) around an all-channel gradient every --sketch-its iterations; "
+                        "same problem. GPU, --pdhg-weighted, PCA-compressed data (0: off)",
+           {"sketch"}, 0)
+  , sketchFixed(parser, "V", "Coil sketching: channels kept as they are (default: all but one)", {"sketch-fixed"}, -1)
+  , sketchIts(parser, "N", "Coil sketching: all channels every N iterations (20; 1: always, the plain iteration)",
+              {"sketch-its"}, 20)
+  , sketchDraw(parser, "M", "Coil sketching: a new random combination every M iterations (0: after each all-channel one)",
+               {"sketch-redraw"}, 0)
+  , sketchSeed(parser, "S", "Coil sketching: seed of the random combinations (1)", {"sketch-seed"}, 1)
+  , sketchEig(parser, "N", "Coil sketching: sketches whose largest eigenvalue can raise the one for the step sizes (1)",
+              {"sketch-eig"}, 1)
+  , sketchUntil(parser, "N", "Coil sketching: sketch during the first N iterations only, all channels after (0: throughout)",
+                {"sketch-until"}, 0)
+  , sketchNoNorm(parser, "", "Coil sketching: do not scale the sketched maps to the root-sum-of-squares of all the maps",
+                 {"sketch-no-norm"})
+  , sketchGap(parser, "", "Coil sketching: log how far the sketched curvature is below the full one (--sketch-eig sketches)",
+              {"sketch-gap"})
 {
 }
 
@@ -99,7 +117,11 @@ auto PDHGArgs::Get() -> rl::PDHG::Opts
   if (!(ratio.Get() > 0.f)) { throw rl::Log::Failure("PDHG", "--pdhg-ratio must be positive"); }
   return rl::PDHG::Opts{
     .adaptive = adaptive, .lad = lad, .weighted = weighted, .imax = its.Get(), .tol = tol.Get(), .λE = λE.Get(),
-    .ratio = ratio.Get(), .checkEvery = check.Get(), .termSteps = termSteps, .autoRatio = autoRatio};
+    .ratio = ratio.Get(), .checkEvery = check.Get(), .termSteps = termSteps, .autoRatio = autoRatio,
+    .sketchCoils = sketch.Get(), .sketchFixed = sketchFixed.Get(), .sketchIts = sketchIts.Get(),
+    .sketchDraw = sketchDraw.Get(), .sketchSeed = sketchSeed.Get(), .sketchEig = sketchEig.Get(),
+    .sketchUntil = sketchUntil.Get(),
+    .sketchNorm = !sketchNoNorm, .sketchGap = sketchGap};
 }
 
 ADMMArgs::ADMMArgs(args::Subparser &parser)

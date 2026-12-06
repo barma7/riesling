@@ -23,6 +23,15 @@ auto RunGPU(Cx5 const                                 &data,
   s.autoRatio = opts.autoRatio;
   s.termSteps = opts.termSteps;
   s.checkEvery = opts.checkEvery;
+  s.sketchCoils = int(opts.sketchCoils);
+  s.sketchFixed = int(opts.sketchFixed);
+  s.sketchIts = opts.sketchIts;
+  s.sketchSeed = unsigned(opts.sketchSeed);
+  s.sketchEig = int(opts.sketchEig);
+  s.sketchNorm = opts.sketchNorm;
+  s.sketchDraw = opts.sketchDraw;
+  s.sketchUntil = opts.sketchUntil;
+  s.sketchGap = opts.sketchGap;
   s.nT = data.dimension(4);
   Index const                   nTP = data.dimension(0) * data.dimension(1) * data.dimension(2);
   std::vector<gpu::Cxf const *> b(s.nT);

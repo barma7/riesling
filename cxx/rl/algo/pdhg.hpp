@@ -21,6 +21,10 @@ struct Opts
   Index checkEvery = 0;    // > 0: residual stopping test every so many iterations (GPU only)
   bool  termSteps = false; // Per-term steps (Pock & Chambolle 2011, block form); GPU only
   bool  autoRatio = false; // Start from the data, then adapt to (|x|/|y|)² at 50, 100, ... (pdhg.cpp, DataRatio)
+  // Coil sketching (GPU only, rl/gpu/pdhg.hpp): iterate on sketchCoils channels (0: off), sketchFixed of them the data's
+  // first ones (< 0: all but one), a new sketch and an all-channel gradient every sketchIts iterations
+  Index sketchCoils = 0, sketchFixed = -1, sketchIts = 20, sketchDraw = 0, sketchSeed = 1, sketchEig = 1, sketchUntil = 0;
+  bool  sketchNorm = true, sketchGap = false;
 };
 
 auto Run(Vector const &b, Op::Ptr E, Op::Ptr P, std::vector<Regularizer> const &regs, Opts opts, Debug d = nullptr) -> Vector;

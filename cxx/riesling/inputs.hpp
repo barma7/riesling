@@ -72,6 +72,8 @@ struct PDHGArgs
   args::ValueFlag<Index> its, check;
   args::ValueFlag<float> tol, λE, ratio;
   args::Flag             autoRatio, termSteps;
+  args::ValueFlag<Index> sketch, sketchFixed, sketchIts, sketchDraw, sketchSeed, sketchEig, sketchUntil;
+  args::Flag             sketchNoNorm, sketchGap;
 
   PDHGArgs(args::Subparser &parser);
   auto Get() -> rl::PDHG::Opts;

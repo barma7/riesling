@@ -11,6 +11,7 @@
 #include <numeric>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace rl::gpu {
@@ -606,6 +607,45 @@ __global__ void WeightK(float2 *__restrict__ y, float4 const *__restrict__ off, 
   y[i] = make_float2(y[i].x * W, y[i].y * W);
 }
 
+// Sketched maps: out(e, r) = Σ_j R(r, j) maps(e, c0 + j), e over the n elements of one channel's maps
+__global__ void SketchMaps(float2 const *__restrict__ maps, float const *__restrict__ R, long long const n, int const c0,
+                           int const nL, int const nSk, float2 *__restrict__ out)
+{
+  long long const e = blockIdx.x * (long long)blockDim.x + threadIdx.x;
+  if (e >= n) { return; }
+  for (int r = 0; r < nSk; r++) {
+    float2 a = make_float2(0.f, 0.f);
+    for (int j = 0; j < nL; j++) {
+      float const  w = R[r * nL + j];
+      float2 const m = maps[e + n * (c0 + j)];
+      a.x = fmaf(w, m.x, a.x);
+      a.y = fmaf(w, m.y, a.y);
+    }
+    out[e + n * r] = a;
+  }
+}
+
+// out = apo times the factor per voxel that gives the sketched maps (the first nFix maps, then smaps) the
+// root-sum-of-squares of all nC maps. One map set (nMB = 1).
+__global__ void SketchApo(float2 const *__restrict__ maps, float2 const *__restrict__ smaps, float const *__restrict__ apo,
+                          long long const N, int const nC, int const nFix, int const nSk, float *__restrict__ out)
+{
+  long long const v = blockIdx.x * (long long)blockDim.x + threadIdx.x;
+  if (v >= N) { return; }
+  float full = 0.f, sk = 0.f;
+  for (int c = 0; c < nC; c++) {
+    float2 const m = maps[v + N * c];
+    float const  e = m.x * m.x + m.y * m.y;
+    full += e;
+    if (c < nFix) { sk += e; }
+  }
+  for (int r = 0; r < nSk; r++) {
+    float2 const m = smaps[v + N * r];
+    sk += m.x * m.x + m.y * m.y;
+  }
+  out[v] = sk > 0.f ? apo[v] * sqrtf(full / sk) : apo[v];
+}
+
 struct SNUFFT::Impl
 {
   SNUFFTSetup set;
@@ -620,6 +660,11 @@ struct SNUFFT::Impl
   DBuf<Bin>    bins;
   DBuf<float2> maps, basis, ws, yk, xin, xout, kfull;
   DBuf<float>  apo;
+  // Coil sketch of the device-pointer interface (setSketch): channels = the first nFix maps, then the nSk maps of smaps
+  DBuf<float2> smaps;
+  DBuf<float>  sapo;          // apo times the sketch's normalisation, if asked for
+  int          nFix = -1, nSk = 0; // nFix < 0: no sketch
+  bool         sNorm = false;
   long long    nValid = 0;
   int          CB = 1;            // Coils per spreading pass: ws holds CB grids (x nB), yk CB channels
   bool         batchChosen = false; // By the caller (setCoilBatch) or by the host interface's first use
@@ -636,6 +681,13 @@ struct SNUFFT::Impl
   ~Impl() { cufftDestroy(plan); }
 
   auto samples() const -> Samples { return Samples{ki.p, off.p, idx.p, brow.p, nValid, 0, nValid}; }
+  auto nCA() const -> int { return nFix < 0 ? geo.nC : nFix + nSk; } // Channels of the device-pointer interface
+  auto mapOf(int const c) const -> std::pair<float2 const *, int>    // The map buffer of channel c and its index there
+  {
+    if (nFix < 0 || c < nFix) { return {maps.p, c}; }
+    return {smaps.p, c - nFix};
+  }
+  auto apoA() const -> float const * { return (nFix >= 0 && sNorm) ? sapo.p : apo.p; }
   void interp(int const c, bool const weightedOut, float2 *out, bool const toFull, Dual const d = {}) const;
   void hostBuffers(); // The staging vectors of the host-pointer interface, allocated when first used
   // Spreads nc coils from c on into the first nc grids of the workspace; in: the samples of coil c, the others follow
@@ -988,7 +1040,7 @@ auto SNUFFT::deviceBytes() const -> size_t
   auto const &m = *impl_;
   return m.ki.bytes() + m.off.bytes() + m.idx.bytes() + m.brow.bytes() + m.wch.bytes() + m.bins.bytes() + m.maps.bytes() +
          m.basis.bytes() +
-         m.ws.bytes() + m.yk.bytes() + m.xin.bytes() + m.xout.bytes() + m.kfull.bytes() + m.apo.bytes();
+         m.ws.bytes() + m.yk.bytes() + m.xin.bytes() + m.xout.bytes() + m.kfull.bytes() + m.apo.bytes() + m.smaps.bytes() + m.sapo.bytes();
 }
 
 auto SNUFFT::times() const -> SNUFFTTimes { return impl_->times; }
@@ -1134,7 +1186,42 @@ auto SNUFFT::setCoilBatch(int const n, size_t const keepFree) const -> int
 auto SNUFFT::coilBatch() const -> int { return impl_->CB; }
 
 auto SNUFFT::nK() const -> int64_t { return impl_->nValid; }
-auto SNUFFT::nC() const -> int64_t { return impl_->set.nC; }
+auto SNUFFT::nC() const -> int64_t { return impl_->nCA(); }
+auto SNUFFT::nCFull() const -> int64_t { return impl_->set.nC; }
+
+void SNUFFT::setSketch(int const nFix, int const nSk, float const *R, bool const norm) const
+{
+  auto &m = *impl_;
+  Check(cudaDeviceSynchronize(), "sync");
+  if (nFix < 0) {
+    m.nFix = -1;
+    m.nSk = 0;
+    return;
+  }
+  int const nL = m.geo.nC - nFix;
+  if (nFix > m.geo.nC || nSk < 0 || nFix + nSk < 1 || (nSk > 0 && (nL < 1 || !R))) {
+    throw std::runtime_error("GPU SENSE-NUFFT: coil sketch sizes");
+  }
+  if (m.wch.n) { throw std::runtime_error("GPU SENSE-NUFFT: a coil sketch needs k-space weights shared by the channels"); }
+  if (norm && m.geo.nMB != 1) { throw std::runtime_error("GPU SENSE-NUFFT: a normalised coil sketch needs one set of maps"); }
+  long long const nM = m.geo.N * m.geo.nMB;
+  if (nSk > 0) {
+    if ((long long)m.smaps.n != nM * nSk) { m.smaps.alloc(nM * nSk); }
+    DBuf<float> dR;
+    dR.upload(R, size_t(nSk) * nL);
+    SketchMaps<<<Blocks(nM), Threads>>>(m.maps.p, dR.p, nM, nFix, nL, nSk, m.smaps.p);
+    Check(cudaGetLastError(), "sketch maps");
+    Check(cudaDeviceSynchronize(), "sync");
+  }
+  if (norm) {
+    if ((long long)m.sapo.n != m.geo.N) { m.sapo.alloc(m.geo.N); }
+    SketchApo<<<Blocks(m.geo.N), Threads>>>(m.maps.p, m.smaps.p, m.apo.p, m.geo.N, m.geo.nC, nFix, nSk, m.sapo.p);
+    Check(cudaGetLastError(), "sketch apo");
+  }
+  m.sNorm = norm;
+  m.nFix = nFix;
+  m.nSk = nSk;
+}
 
 void SNUFFT::sync() const { Check(cudaDeviceSynchronize(), "sync"); }
 
@@ -1161,21 +1248,20 @@ auto WeightedNorm2(float2 const *y, float4 const *off, float const *wch, long lo
 auto SNUFFT::dualNorm2D(Cxf const *y) const -> double
 {
   auto const &m = *impl_;
-  return WeightedNorm2(reinterpret_cast<float2 const *>(y), m.off.p, m.wch.n ? m.wch.p : nullptr, m.nValid, int(m.set.nC), true);
+  return WeightedNorm2(reinterpret_cast<float2 const *>(y), m.off.p, m.wch.n ? m.wch.p : nullptr, m.nValid, m.nCA(), true);
 }
 
 auto SNUFFT::weightedNorm2D(Cxf const *y) const -> double
 {
   auto const &m = *impl_;
-  return WeightedNorm2(reinterpret_cast<float2 const *>(y), m.off.p, m.wch.n ? m.wch.p : nullptr, m.nValid, int(m.set.nC),
-                       false);
+  return WeightedNorm2(reinterpret_cast<float2 const *>(y), m.off.p, m.wch.n ? m.wch.p : nullptr, m.nValid, m.nCA(), false);
 }
 
 void SNUFFT::weightD(Cxf *y) const
 {
   auto const     &m = *impl_;
-  long long const n = m.nValid * m.set.nC;
-  WeightK<<<Blocks(n), Threads>>>(reinterpret_cast<float2 *>(y), m.off.p, m.wch.n ? m.wch.p : nullptr, m.nValid, int(m.set.nC));
+  long long const n = m.nValid * m.nCA();
+  WeightK<<<Blocks(n), Threads>>>(reinterpret_cast<float2 *>(y), m.off.p, m.wch.n ? m.wch.p : nullptr, m.nValid, m.nCA());
   Check(cudaGetLastError(), "weight");
 }
 
@@ -1207,8 +1293,10 @@ void SNUFFT::forwardD(Cxf const *x, Cxf *y, float const s) const
   auto const &m = *impl_;
   auto const  xd = reinterpret_cast<float2 const *>(x);
   auto const  yd = reinterpret_cast<float2 *>(y);
-  for (int c = 0; c < m.geo.nC; c++) {
-    Expand<<<Blocks(m.geo.G), Threads>>>(m.geo, xd, m.maps.p, m.apo.p, m.ws.p, c, s);
+  int const   nC = m.nCA();
+  for (int c = 0; c < nC; c++) {
+    auto const [mp, mc] = m.mapOf(c);
+    Expand<<<Blocks(m.geo.G), Threads>>>(m.geo, xd, mp, m.apoA(), m.ws.p, mc, s);
     Check(cudaGetLastError(), "expand");
     m.fft(true);
     m.interp(c, false, yd + m.nValid * c, false);
@@ -1220,36 +1308,39 @@ void SNUFFT::adjointD(Cxf const *y, Cxf *x, float const s, bool const add) const
   auto const &m = *impl_;
   auto const  yd = reinterpret_cast<float2 const *>(y);
   auto const  xd = reinterpret_cast<float2 *>(x);
-  for (int c = 0; c < m.geo.nC; c += m.CB) {
-    int const nc = std::min(m.CB, m.geo.nC - c);
+  int const   nC = m.nCA();
+  for (int c = 0; c < nC; c += m.CB) {
+    int const nc = std::min(m.CB, nC - c);
     m.spread(c, yd + m.nValid * c, false, nc);
     for (int cc = 0; cc < nc; cc++) {
+      auto const [mp, mc] = m.mapOf(c + cc);
       m.fft(false, cc);
-      Collect<<<Blocks(m.geo.N), Threads>>>(m.geo, m.grid(cc), m.maps.p, m.apo.p, xd, c + cc, s, c + cc == 0,
-                                            c + cc == m.geo.nC - 1, add);
+      Collect<<<Blocks(m.geo.N), Threads>>>(m.geo, m.grid(cc), mp, m.apoA(), xd, mc, s, c + cc == 0, c + cc == nC - 1, add);
       Check(cudaGetLastError(), "collect");
     }
   }
 }
 
-void SNUFFT::normalD(Cxf const *x, Cxf *y, float const s) const
+void SNUFFT::normalD(Cxf const *x, Cxf *y, float const s, Cxf const *x2) const
 {
   auto const &m = *impl_;
   auto const  xd = reinterpret_cast<float2 const *>(x);
   auto const  yd = reinterpret_cast<float2 *>(y);
-  for (int c = 0; c < m.geo.nC; c += m.CB) {
-    int const nc = std::min(m.CB, m.geo.nC - c);
+  int const   nC = m.nCA();
+  for (int c = 0; c < nC; c += m.CB) {
+    int const nc = std::min(m.CB, nC - c);
     for (int cc = 0; cc < nc; cc++) {
-      Expand<<<Blocks(m.geo.G), Threads>>>(m.geo, xd, m.maps.p, m.apo.p, m.ws.p, c + cc, 1.f);
+      auto const [mp, mc] = m.mapOf(c + cc);
+      Expand<<<Blocks(m.geo.G), Threads>>>(m.geo, xd, mp, m.apoA(), m.ws.p, mc, 1.f, reinterpret_cast<float2 const *>(x2));
       Check(cudaGetLastError(), "expand");
       m.fft(true);
       m.interp(c + cc, m.weighted, m.yk.p + m.nValid * cc, false);
     }
     m.spread(c, m.yk.p, false, nc);
     for (int cc = 0; cc < nc; cc++) {
+      auto const [mp, mc] = m.mapOf(c + cc);
       m.fft(false, cc);
-      Collect<<<Blocks(m.geo.N), Threads>>>(m.geo, m.grid(cc), m.maps.p, m.apo.p, yd, c + cc, s, c + cc == 0,
-                                            c + cc == m.geo.nC - 1);
+      Collect<<<Blocks(m.geo.N), Threads>>>(m.geo, m.grid(cc), mp, m.apoA(), yd, mc, s, c + cc == 0, c + cc == nC - 1);
       Check(cudaGetLastError(), "collect");
     }
   }
@@ -1274,14 +1365,16 @@ void SNUFFT::dataDualD(Cxf const *xhat, Cxf *y, Cxf const *b, float const sigma,
     d.adx = m.yk.p;
     d.res = res;
   }
-  for (int c = 0; c < m.geo.nC; c++) {
+  int const nC = m.nCA();
+  for (int c = 0; c < nC; c++) {
+    auto const [mp, mc] = m.mapOf(c);
     if (res) { // A (x̂ - x) of this channel into yk, for the residual
-      Expand<<<Blocks(m.geo.G), Threads>>>(m.geo, xd, m.maps.p, m.apo.p, m.ws.p, c, 1.f, reinterpret_cast<float2 const *>(x));
+      Expand<<<Blocks(m.geo.G), Threads>>>(m.geo, xd, mp, m.apoA(), m.ws.p, mc, 1.f, reinterpret_cast<float2 const *>(x));
       Check(cudaGetLastError(), "expand");
       m.fft(true);
       m.interp(c, false, m.yk.p, false);
     }
-    Expand<<<Blocks(m.geo.G), Threads>>>(m.geo, xd, m.maps.p, m.apo.p, m.ws.p, c, 1.f);
+    Expand<<<Blocks(m.geo.G), Threads>>>(m.geo, xd, mp, m.apoA(), m.ws.p, mc, 1.f);
     Check(cudaGetLastError(), "expand");
     m.fft(true);
     m.interp(c, false, nullptr, false, d);

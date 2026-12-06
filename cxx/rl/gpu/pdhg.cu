@@ -5,6 +5,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <random>
 #include <stdexcept>
@@ -770,10 +771,10 @@ auto TridiagMax(std::vector<double> const &a, std::vector<double> const &b) -> d
   return hi;
 }
 
-// λmax(Aᴴ W A) of one time point by Lanczos on the device
-auto LanczosMaxD(SNUFFT const &A, Vol const &g, int const its, std::function<void(std::string const &)> const &log) -> float
+// Largest eigenvalue of a symmetric operator on vectors of n elements by Lanczos on the device; apply(v, w): w = Op v
+auto LanczosMaxOp(std::function<void(float2 const *, float2 *)> const &apply, long long const n, int const its,
+                  std::function<void(std::string const &)> const &log, std::string const &what) -> float
 {
-  long long const n = g.N * g.nB;
   DeviceBuffer    bv(n * sizeof(float2)), bu(n * sizeof(float2)), bw(n * sizeof(float2));
   {
     std::mt19937                          gen(42);
@@ -792,7 +793,7 @@ auto LanczosMaxD(SNUFFT const &A, Vol const &g, int const its, std::function<voi
   double              b = 0., lam = 0.;
   for (int it = 0; it < its; it++) {
     float2 *v = bv.as<float2>(), *u = bu.as<float2>(), *w = bw.as<float2>();
-    A.normalD(reinterpret_cast<Cxf const *>(v), reinterpret_cast<Cxf *>(w), 1.f);
+    apply(v, w);
     double const a = red.dot(v, w, n);
     Lanczos3K<<<Blocks(n), Threads>>>(w, v, u, float(a), float(b), n);
     al.push_back(a);
@@ -803,8 +804,16 @@ auto LanczosMaxD(SNUFFT const &A, Vol const &g, int const its, std::function<voi
     std::swap(bu, bv); // u = previous v
     ScaleK<<<Blocks(n), Threads>>>(bv.as<float2>(), w, float(1. / b), n);
   }
-  log("Lanczos λmax(AᴴWA) " + std::to_string(lam) + " after " + std::to_string(al.size()) + " iterations");
+  log("Lanczos λmax(" + what + ") " + std::to_string(lam) + " after " + std::to_string(al.size()) + " iterations");
   return float(lam);
+}
+
+// λmax(Aᴴ W A) of one time point
+auto LanczosMaxD(SNUFFT const &A, Vol const &g, int const its, std::function<void(std::string const &)> const &log) -> float
+{
+  return LanczosMaxOp(
+    [&A](float2 const *v, float2 *w) { A.normalD(reinterpret_cast<Cxf const *>(v), reinterpret_cast<Cxf *>(w), 1.f); },
+    g.N * g.nB, its, log, "AᴴWA");
 }
 
 // Device time per phase of the iteration (CUDA events), for the log
@@ -983,6 +992,405 @@ auto DataRatio(SNUFFT const &A, PDHGSetup const &s, Vol const &g, Steps const &s
   return r;
 }
 
+/*
+ * PDHG with coil sketching (PDHGSetup::sketchCoils), for the weighted least-squares data term f(x) = ½|Ax - b|²_W.
+ *
+ * The data dual in the image domain. The dual step of f is linear, y⁺ = (y + σ W(A x̂ - b)) / (1 + σ), and the primal step
+ * needs only z = Aᴴy, so z⁺ = (z + σ ∇f(x̂)) / (1 + σ) with ∇f(x̂) = AᴴWA x̂ - c, c = AᴴWb: the same iterations as RunPDHG
+ * with one normal operator per iteration and no k-space vector on the device.
+ *
+ * The sketch. Every sketchIts iterations ("an anchor") the gradient is taken with all channels, g_t = ∇f(x̂_t). In between
+ * it is estimated with fewer channels (Oscanoa et al., MRM 2024; the form of a variance-reduced gradient),
+ *
+ *   ∇f(x̂) ≈ g_t + A_SᴴWA_S (x̂ - x̂_t),   A_S = (S ⊗ I) A,
+ *
+ * exact at the anchor, and exact everywhere for the channels S keeps as they are (without map normalisation). S keeps the
+ * first channels (of a PCA compression: most of the energy) and adds random ±1 combinations of the others
+ * (SNUFFT::setSketch), redrawn every sketchDraw iterations (0: at the anchors). z is never reset: the estimate goes
+ * through the same damped dual step as the exact gradient does in RunPDHG, so the step sizes and the automatic ratio act
+ * as there. A fixed point has z = ∇f(x) and z + Σ T_iᴴ y_i = 0: the solution of the original problem, whatever S.
+ * sketchIts = 1 is RunPDHG itself in this form (a test of this function).
+ *
+ * Stopping is decided at the anchors only, where the gradient is exact (checkEvery > 0: the primal residual |Kᴴy|, the
+ * terms' dual residuals, and |z - ∇f(x̂)| relative to |AᴴWb| in place of the data dual's residual; else |Δx|).
+ */
+__global__ void EmaK(float2 *__restrict__ z, float2 const *__restrict__ d, float2 const *__restrict__ w, float const sigma,
+                     long long const n)
+{
+  long long const e = blockIdx.x * (long long)blockDim.x + threadIdx.x;
+  if (e >= n) { return; }
+  float2      g = d[e];
+  float const f = 1.f / (1.f + sigma);
+  if (w) { g = make_float2(g.x + w[e].x, g.y + w[e].y); }
+  z[e] = make_float2(fmaf(sigma, g.x, z[e].x) * f, fmaf(sigma, g.y, z[e].y) * f);
+}
+
+void RunPDHGSketch(SNUFFT const                                    &A,
+                   PDHGSetup const                                 &s,
+                   std::vector<Cxf const *> const                  &b,
+                   Cxf                                             *x,
+                   std::function<bool(PDHGStatus const &)> const    &status,
+                   std::function<void(int64_t, Cxf const *)> const &debug,
+                   int64_t const                                    debugEvery,
+                   std::function<void(std::string const &)> const  &log)
+{
+  Vol const       g = MakeVol(s);
+  long long const nP = s.tgv ? 4 * g.nI : g.nI; // [x; v]
+  long long const nX = g.N * g.nB;              // One time point of x
+  A.setSketch(-1, 0, nullptr, false);
+  int const       nCf = int(A.nCFull()), nCs = s.sketchCoils;
+  int const       nFix = s.sketchFixed < 0 ? nCs - 1 : s.sketchFixed;
+  int const       nSk = nCs - nFix, nL = nCf - nFix;
+  long long const nCKf = nCf * A.nK();
+  if ((long long)b.size() != s.nT) { throw std::runtime_error("GPU PDHG: one data set per time point"); }
+  if (s.data != DataDual::WLS) {
+    throw std::runtime_error("GPU PDHG: coil sketching needs the weighted least-squares data term (--pdhg-weighted)");
+  }
+  if (nCs < 1 || nCs > nCf || (nCs == nCf && nSk > 0) || nFix < 0 || nSk < 0 || s.sketchIts < 1 || s.sketchDraw < 0) {
+    throw std::runtime_error("GPU PDHG: coil sketch of " + std::to_string(nCs) + " channels (" + std::to_string(nFix) +
+                             " kept) from " + std::to_string(nCf) + ": need 1 <= sketch < channels, 0 <= kept <= sketch");
+  }
+  bool llr = false, wave = false, guided = false;
+  for (auto const &t : s.terms) {
+    if (!s.tgv && (t.T == Transform::TGV1 || t.T == Transform::TGV2 || t.T == Transform::TGV1G)) {
+      throw std::runtime_error("GPU PDHG: TGV terms need the [x; v] unknowns");
+    }
+    guided = guided || t.T == Transform::TGV1G;
+    llr = llr || t.P == ProxKind::LLR;
+    wave = wave || t.P == ProxKind::Wavelets;
+    if ((t.P == ProxKind::LLR || t.P == ProxKind::Wavelets) && t.T != Transform::Identity) {
+      throw std::runtime_error("GPU PDHG: LLR and wavelets on the image only");
+    }
+  }
+  if (guided != bool(s.guide)) { throw std::runtime_error("GPU PDHG: a guide field needs a guided TGV term, and the reverse"); }
+  if (guided && (long long)s.guide->size() != 3 * g.N) {
+    throw std::runtime_error("GPU PDHG: the guide field must have 3 components per voxel");
+  }
+  log("Coil sketch: " + std::to_string(nCs) + " of " + std::to_string(nCf) + " channels (" + std::to_string(nFix) + " kept, " +
+      std::to_string(nSk) + " random), all channels every " + std::to_string(s.sketchIts) + " iterations, a new sketch " +
+      (s.sketchDraw > 0 ? "every " + std::to_string(s.sketchDraw) : std::string("after each")) +
+      (s.sketchNorm ? ", maps normalised" : "") +
+      (s.sketchUntil > 0 ? ", all channels from iteration " + std::to_string(s.sketchUntil) : std::string()));
+
+  A.setCoilBatch(1);
+  Reducer red;
+  // With all channels, the data on the device one time point at a time: c = AᴴWb, the scales of the residuals (as
+  // ResidualScales) and what the starting step ratio needs (as DataRatio)
+  DeviceBuffer bC(g.nI * sizeof(float2));
+  double       n1 = 0., q = 0., bW = 0.;
+  {
+    DeviceBuffer bB(nCKf * sizeof(float2)), tmp(s.autoRatio ? nX * sizeof(float2) : 0);
+    for (int64_t t = 0; t < s.nT; t++) {
+      auto const B = bB.as<Cxf>(), C = bC.as<Cxf>() + t * nX;
+      A.toDeviceOrder(b[t], B);
+      bW += A.weightedNorm2D(B);
+      A.weightD(B);
+      A.adjointD(B, C, 1.f, false);
+      auto const c = reinterpret_cast<float2 const *>(C);
+      n1 += red.dot(c, c, nX);
+      if (s.autoRatio) {
+        A.normalD(C, tmp.as<Cxf>(), 1.f);
+        q += red.dot(c, tmp.as<float2>(), nX);
+      }
+    }
+    A.sync();
+  }
+  double const scaleP = std::sqrt(n1), scaleD = std::sqrt(bW);
+
+  // The sketches: Rademacher combinations of the channels after the kept ones, scaled to E[RᵀR] = I
+  std::mt19937       gen(s.sketchSeed);
+  std::vector<float> R(size_t(nSk) * nL);
+  auto const         draw = [&] {
+    std::bernoulli_distribution d(0.5);
+    float const                 a = nSk > 1 ? 1.f / std::sqrt(float(nSk)) : 1.f;
+    for (auto &e : R) {
+      e = d(gen) ? a : -a;
+    }
+    A.setSketch(nFix, nSk, R.data(), s.sketchNorm);
+  };
+  auto const signs = [&] {
+    std::string m;
+    for (size_t i = 0; i < R.size(); i++) {
+      if (i && i % nL == 0) { m += ' '; }
+      m += R[i] > 0.f ? '+' : '-';
+    }
+    return m;
+  };
+
+  // Step sizes from λmax of all channels and of the first sketchEig sketches, the largest (the generator then starts
+  // again, so they are the first ones used; the later sketches are not checked). sketchEig = 0: all channels only.
+  float lamE = s.lambdaE, lamAll = s.lambdaE; // lamAll: all channels only, for the steps past sketchUntil
+  if (!(lamE > 0.f)) {
+    float const lamFull = LanczosMaxD(A, g, s.lanczosIts, log);
+    log("  (all " + std::to_string(nCf) + " channels: λmax " + std::to_string(lamFull) + ")");
+    lamE = 1.02f * lamFull;
+    lamAll = lamE;
+    for (int i = 0; i < (s.sketchIts > 1 ? s.sketchEig : 0); i++) {
+      draw();
+      float const l = LanczosMaxD(A, g, s.lanczosIts, log);
+      log("  (sketch " + signs() + ": λmax " + std::to_string(l) + ")");
+      lamE = std::max(lamE, 1.02f * l);
+      if (s.sketchGap) {
+        /* How far the sketched curvature H_S = A_SᴴWA_S is below the full H = AᴴWA. If each sketch's model were solved
+         * exactly the error would obey e⁺ = (I - (H_S + ∂²g)⁻¹ (H + ∂²g)) e, which needs H < 2 H_S + ∂²g: λmax(H - 2 H_S)
+         * > 0 means that only the regularizers, or leaving a sketch early, keep such directions stable.
+         */
+        DeviceBuffer tmp(nX * sizeof(float2));
+        for (float const a : {2.f, 1.f}) {
+          auto const op = [&](float2 const *v, float2 *w) {
+            A.setSketch(-1, 0, nullptr, false);
+            A.normalD(reinterpret_cast<Cxf const *>(v), reinterpret_cast<Cxf *>(w), 1.f);
+            A.setSketch(nFix, nSk, R.data(), s.sketchNorm);
+            A.normalD(reinterpret_cast<Cxf const *>(v), tmp.as<Cxf>(), 1.f);
+            AxpyK<<<Blocks(nX), Threads>>>(w, tmp.as<float2>(), -a, nX);
+            Check(cudaGetLastError(), "axpy");
+          };
+          float const gap = LanczosMaxOp(op, nX, s.lanczosIts, log, a == 2.f ? "H - 2 H_S" : "H - H_S");
+          log(std::string("  (sketch ") + signs() + ": λmax(H - " + (a == 2.f ? "2 " : "") + "H_S) " + std::to_string(gap) + ")");
+        }
+      }
+    }
+    gen.seed(s.sketchSeed);
+    A.setSketch(-1, 0, nullptr, false);
+  }
+  float L = lamE;
+  for (auto const &t : s.terms) {
+    L += t.norm2;
+  }
+  float ratio = s.ratio;
+  Steps st = MakeSteps(s, lamE, L);
+  st.scale(ratio);
+  log("λmax for the steps " + std::to_string(lamE) + (s.lambdaE > 0.f ? " (given)" : " (estimated, x 1.02)") + ", L " +
+      std::to_string(L) + (s.termSteps ? ", per-term steps" : "") + ", R " + std::to_string(ratio) + ": σ_data " +
+      std::to_string(st.sD) + ", τ_x " + std::to_string(st.tx) + (s.tgv ? ", τ_v " + std::to_string(st.tv) : std::string()));
+
+  int64_t rows = 0;
+  for (auto const &t : s.terms) {
+    rows += TermRows(t.T, g.nI);
+  }
+  bool const   second = llr || (wave && s.checkEvery > 0);
+  bool const   sketching = s.sketchIts > 1;
+  // X, X̂; z and the gradient (c is allocated); with sketches the anchor x̂_t and A_SᴴWA_S (x̂ - x̂_t)
+  size_t const need = size_t(2 * nP + (sketching ? 4 : 2) * g.nI + rows + (second ? g.nI : 0)) * sizeof(float2) +
+                      (guided ? size_t(3 * g.N) * sizeof(float) : 0);
+  size_t const avail = DeviceFreeBytes();
+  log("Device memory for the iterations " + GB(need) + " (free " + GB(avail) + ")");
+  if (need + (size_t(256) << 20) > avail) {
+    throw std::runtime_error("GPU PDHG needs " + GB(need) + " of device memory for its vectors, " + GB(avail) + " are free.");
+  }
+  DeviceBuffer bX(nP * sizeof(float2)), bXh(nP * sizeof(float2)), bZ0(g.nI * sizeof(float2)), bG(g.nI * sizeof(float2));
+  DeviceBuffer bXt(sketching ? g.nI * sizeof(float2) : 0), bW2(sketching ? g.nI * sizeof(float2) : 0);
+  DeviceBuffer bZ(second ? g.nI * sizeof(float2) : 0);
+  std::vector<DeviceBuffer> bY;
+  for (auto const &t : s.terms) {
+    bY.emplace_back(TermRows(t.T, g.nI) * sizeof(float2));
+    bY.back().zero();
+  }
+  DeviceBuffer bXi(guided ? 3 * g.N * sizeof(float) : 0); // ξ of guided TGV
+  if (guided) { bXi.upload(s.guide->data(), 3 * g.N * sizeof(float)); }
+  float const *xi = guided ? bXi.as<float>() : nullptr;
+  bX.zero();
+  bXh.zero();
+  bZ0.zero();
+  {
+    size_t const before = A.deviceBytes();
+    int const    cb = A.setCoilBatch(0, size_t(256) << 20);
+    log("Spreading " + std::to_string(cb) + (cb == 1 ? " coil" : " coils") + " per pass (" + GB(A.deviceBytes() - before) +
+        " more on the device, " + GB(DeviceFreeBytes()) + " left free)");
+  }
+  if (s.autoRatio) { // As DataRatio
+    double const alpha = n1 / q, x2 = alpha * alpha * n1, yd2 = std::max(bW - alpha * n1, 0.);
+    double       yr2 = 0.;
+    for (size_t ir = 0; ir < s.terms.size(); ir++) {
+      yr2 += DualBound2(s.terms[ir], s) / st.s0[ir];
+    }
+    ratio = float((x2 / st.tx0) / (yd2 / st.sD0 + yr2));
+    log("Step ratio from the data: |x̃|² " + std::to_string(x2) + ", |y_data|² " + std::to_string(yd2) +
+        ", Σ |y_term|²/σ0 <= " + std::to_string(yr2) + ": R " + std::to_string(ratio));
+    st.scale(ratio);
+  }
+  if (s.checkEvery > 0) {
+    log("Residuals at the anchors, relative to |AᴴWb| " + std::to_string(scaleP) + " and |b|_W " + std::to_string(scaleD) +
+        ", tolerance " + std::to_string(s.tol));
+  }
+
+  PhaseTimer          tm;
+  int64_t             nIts = 0, nextRatio = 50, nAnchor = 0, nDraw = 0;
+  double              msAnchor = 0., msSketch = 0., last0 = 0.;
+  double              yd2 = bW; // |W(A x̂ - b)|² in the metric 1/W = |A x̂ - b|²_W at the last anchor: the size of the data dual
+  bool                active = false, pending = true;
+  DeviceBuffer        bRes((1 + s.terms.size()) * sizeof(double)); // [1 + i] term i
+  std::mt19937        genShift(std::random_device{}());
+  std::vector<float2> hx;
+  auto const          Xp = bX.as<float2>(), Zp = bZ0.as<float2>(), Gp = bG.as<float2>();
+  for (int64_t it = 0; it < s.maxIts; it++) {
+    auto const X = bX.as<Cxf>(), Xh = bXh.as<Cxf>();
+    // Past sketchUntil every iteration takes all channels (the plain iteration, the state carries over as it is)
+    bool const past = s.sketchUntil > 0 && it >= s.sketchUntil;
+    if (sketching && s.sketchUntil > 0 && it == s.sketchUntil) { // The sketches' λmax no longer limits the steps
+      st = MakeSteps(s, lamAll, L - lamE + lamAll);
+      st.scale(ratio);
+      log("All channels from iteration " + std::to_string(it) + ", λmax for the steps " + std::to_string(lamAll) + ": σ_data " +
+          std::to_string(st.sD) + ", τ_x " + std::to_string(st.tx));
+    }
+    bool const anchor = past || it % s.sketchIts == 0;
+    bool const chk = s.checkEvery > 0 && it % s.sketchIts == 0 && it > 0;
+    double    *res = chk ? bRes.as<double>() : nullptr;
+    double     resData2 = 0.;
+    if (chk) { bRes.zero(); }
+    if (s.sketchDraw > 0 && it % s.sketchDraw == 0) { pending = true; }
+    // The data dual in the image domain: z = (z + σ ∇f(x̂)) / (1 + σ)
+    tm.mark(0);
+    if (anchor) { // ∇f(x̂) = AᴴWA x̂ - c with all channels, kept with x̂ as the anchor
+      if (active) {
+        A.setSketch(-1, 0, nullptr, false);
+        active = false;
+        if (s.sketchDraw == 0) { pending = true; }
+      }
+      for (int64_t t = 0; t < s.nT; t++) {
+        A.normalD(Xh + t * nX, bG.as<Cxf>() + t * nX, 1.f);
+      }
+      AxpyK<<<Blocks(g.nI), Threads>>>(Gp, bC.as<float2>(), -1.f, g.nI);
+      Check(cudaGetLastError(), "axpy");
+      if (sketching && !past) { Check(cudaMemcpyAsync(bXt.as<Cxf>(), Xh, g.nI * sizeof(float2), cudaMemcpyDeviceToDevice), "copy"); }
+      // The data term there: |A x̂ - b|²_W = Re<x̂, g> - Re<x̂, c> + |b|²_W
+      auto const xh = bXh.as<float2>();
+      yd2 = std::max(red.dot(xh, Gp, g.nI) - red.dot(xh, bC.as<float2>(), g.nI) + bW, 0.);
+      if (chk) { resData2 = red.dot(Zp, Zp, g.nI) - 2. * red.dot(Zp, Gp, g.nI) + red.dot(Gp, Gp, g.nI); }
+      EmaK<<<Blocks(g.nI), Threads>>>(Zp, Gp, nullptr, st.sD, g.nI);
+      Check(cudaGetLastError(), "ema");
+      nAnchor++;
+      if ((sketching && !past) || chk) {
+        char m[200];
+        std::snprintf(m, sizeof(m), "Anchor %lld at iteration %lld: data term ½|Ax̂ - b|²_W %.6E (relative to b %.6E)",
+                      (long long)nAnchor, (long long)it, 0.5 * yd2, yd2 / bW);
+        log(m);
+      }
+    } else { // ∇f(x̂) ≈ g_t + A_SᴴWA_S (x̂ - x̂_t)
+      if (pending) {
+        draw();
+        nDraw++;
+        pending = false;
+        active = true;
+      } else if (!active) {
+        A.setSketch(nFix, nSk, R.data(), s.sketchNorm);
+        active = true;
+      }
+      for (int64_t t = 0; t < s.nT; t++) {
+        A.normalD(Xh + t * nX, bW2.as<Cxf>() + t * nX, 1.f, bXt.as<Cxf>() + t * nX);
+      }
+      EmaK<<<Blocks(g.nI), Threads>>>(Zp, Gp, bW2.as<float2>(), st.sD, g.nI);
+      Check(cudaGetLastError(), "ema");
+    }
+    tm.mark(1);
+    for (size_t ir = 0; ir < s.terms.size(); ir++) {
+      auto const &t = s.terms[ir];
+      if (t.P == ProxKind::LLR) {
+        int shift[3] = {0, 0, 0};
+        if (t.llrShift) {
+          std::uniform_int_distribution<> d(0, t.llrWindow - 1);
+          for (auto &e : shift) {
+            e = d(genShift);
+          }
+        }
+        LLRDual(t, s, Xh, bY[ir].as<Cxf>(), bZ.as<Cxf>(), st.s[ir], shift, X, chk ? res + 1 + ir : nullptr);
+        std::swap(bY[ir], bZ);
+      } else if (t.P == ProxKind::Wavelets) {
+        if (chk) { Check(cudaMemcpyAsync(bZ.as<Cxf>(), bY[ir].as<Cxf>(), g.nI * sizeof(float2), cudaMemcpyDeviceToDevice), "copy"); }
+        WaveletDual(t, s, Xh, bY[ir].as<Cxf>(), st.s[ir], X, chk ? bZ.as<Cxf>() : nullptr, chk ? res + 1 + ir : nullptr);
+      } else {
+        TermDual(t, s, Xh, bY[ir].as<Cxf>(), st.s[ir], X, chk ? res + 1 + ir : nullptr, xi);
+      }
+    }
+    // Primal step x = x - τ (z + Σ Tᴴ y), then x̂ = 2 x - x_old; x̂ holds x_old meanwhile
+    tm.mark(2);
+    Check(cudaMemcpyAsync(Xh, X, nP * sizeof(float2), cudaMemcpyDeviceToDevice), "copy");
+    tm.mark(3);
+    AxpyK<<<Blocks(g.nI), Threads>>>(Xp, Zp, -st.tx, g.nI);
+    Check(cudaGetLastError(), "axpy");
+    tm.mark(4);
+    for (size_t ir = 0; ir < s.terms.size(); ir++) {
+      TermAdjoint(s.terms[ir], s, bY[ir].as<Cxf>(), X, -st.tx, -st.tv, xi);
+    }
+    tm.mark(5);
+    auto const [nx2, ndx2, ndxx2] = red.extrapolate(Xp, bXh.as<float2>(), nP, g.nI);
+    tm.mark(6);
+    tm.add();
+    (anchor ? msAnchor : msSketch) += tm.ms[0] - last0;
+    last0 = tm.ms[0];
+    nIts++;
+    PDHGStatus ps{it, float(std::sqrt(nx2)), float(std::sqrt(ndx2))};
+    if (chk) {
+      std::vector<double> r(1 + s.terms.size());
+      bRes.download(r.data(), r.size() * sizeof(double));
+      double const p2 = ndxx2 / (double(st.tx) * st.tx) + std::max(ndx2 - ndxx2, 0.) / (double(st.tv) * st.tv);
+      ps.primal = float(std::sqrt(p2) / scaleP);
+      double d2 = 0.;
+      for (size_t ir = 0; ir < s.terms.size(); ir++) {
+        d2 += r[1 + ir];
+        ps.dualTerms.push_back(float(std::sqrt(r[1 + ir]) / scaleD));
+      }
+      ps.dual = float(std::sqrt(d2) / scaleD);
+      // |z⁺ - ∇f(x̂)| = |z - ∇f(x̂)| / (1 + σ), as (y_old - y_new) / σ of the k-space dual, but in the image domain
+      ps.dualData = float(std::sqrt(std::max(resData2, 0.)) / (1. + st.sD) / scaleP);
+      ps.normxx = float(std::sqrt(red.dot(Xp, Xp, g.nI)));
+      ps.normdxx = float(std::sqrt(ndxx2));
+    }
+    bool const go = status(ps);
+    // Automatic step ratio as RunPDHG, the size of the data dual W(Ax̂ - b) from the last anchor
+    if (s.autoRatio && it + 1 == nextRatio) {
+      nextRatio *= 2;
+      double yr2 = 0.;
+      for (size_t ir = 0; ir < s.terms.size(); ir++) {
+        auto const y = bY[ir].as<float2>();
+        yr2 += red.dot(y, y, TermRows(s.terms[ir].T, g.nI)) / st.s0[ir];
+      }
+      double const xx2 = red.dot(Xp, Xp, g.nI), xv2 = s.tgv ? std::max(nx2 - xx2, 0.) : 0.;
+      double const x2m = xx2 / st.tx0 + xv2 / st.tv0;
+      double const y2 = yd2 / st.sD0 + yr2;
+      if (y2 > 0. && x2m > 0.) {
+        double const target = x2m / y2;
+        float const  r = std::clamp(float(std::exp(0.5 * std::log(target) + 0.5 * std::log(double(ratio)))), ratio / 2.f,
+                                    2.f * ratio);
+        log("Step ratio τ/σ " + std::to_string(ratio) + " -> " + std::to_string(r) + " (target (|x|/|y|)² " +
+            std::to_string(target) + ": |x|² " + std::to_string(x2m) + ", |y_data|² " + std::to_string(yd2 / st.sD0) +
+            ", |y_terms|² " + std::to_string(yr2) + ", base metrics)");
+        ratio = r;
+        st.scale(ratio);
+      }
+    }
+    if (debug && debugEvery > 0 && it % debugEvery == 0) {
+      hx.resize(nP);
+      bX.download(hx.data(), nP * sizeof(float2));
+      debug(it, reinterpret_cast<Cxf const *>(hx.data()));
+    }
+    if (!go) { break; }
+    if (s.checkEvery > 0) {
+      if (chk && ps.primal < s.tol && ps.dual < s.tol && ps.dualData < s.tol) {
+        log("Residual tolerance reached");
+        break;
+      }
+    } else if (anchor && it > 0 && it % s.sketchIts == 0 && ps.normdx < s.tol * ps.normx) {
+      log("Δ tolerance reached");
+      break;
+    }
+  }
+  A.sync();
+  A.setSketch(-1, 0, nullptr, false);
+  if (nIts) {
+    char m[400];
+    std::snprintf(m, sizeof(m),
+                  "Device time per iteration (ms): data dual %.0f, regularizer duals %.0f, copy %.0f, data adjoint %.0f, "
+                  "regularizer adjoints %.0f, extrapolation %.0f; data dual at the %lld anchors %.0f, at the others %.0f; "
+                  "%lld sketches drawn",
+                  tm.ms[0] / nIts, tm.ms[1] / nIts, tm.ms[2] / nIts, tm.ms[3] / nIts, tm.ms[4] / nIts, tm.ms[5] / nIts,
+                  (long long)nAnchor, msAnchor / std::max<int64_t>(nAnchor, 1), msSketch / std::max<int64_t>(nIts - nAnchor, 1),
+                  (long long)nDraw);
+    log(m);
+  }
+  bX.download(x, g.nI * sizeof(float2));
+}
+
 } // namespace
 
 auto TermRows(Transform const T, int64_t const n) -> int64_t { return Components(T) * n; }
@@ -1136,6 +1544,10 @@ void RunPDHG(SNUFFT const                                    &A,
              int64_t const                                    debugEvery,
              std::function<void(std::string const &)> const  &log)
 {
+  if (s.sketchCoils > 0) {
+    RunPDHGSketch(A, s, b, x, status, debug, debugEvery, log);
+    return;
+  }
   Vol const       g = MakeVol(s);
   long long const nP = s.tgv ? 4 * g.nI : g.nI; // [x; v]
   long long const nX = g.N * g.nB;              // One time point of x

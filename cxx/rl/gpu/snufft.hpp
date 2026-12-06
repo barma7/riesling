@@ -117,12 +117,22 @@ public:
    * channel-major, nC x nK(), the valid samples in the operator's internal order. Asynchronous (default stream).
    */
   auto nK() const -> int64_t;                                 // Samples per channel in device order (= nValid())
-  auto nC() const -> int64_t;                                 // Channels
+  auto nC() const -> int64_t;                                 // Channels (those of the sketch while one is set)
+  auto nCFull() const -> int64_t;                             // Channels of the maps
+  /* Coil sketch (Oscanoa et al., "Coil sketching for computationally efficient MR iterative reconstruction", MRM 2024):
+   * the functions below then apply (S ⊗ I) A instead of A, S = [I 0; 0 R]: the first nFix channels as they are, then nSk
+   * channels whose maps are the combinations R (nSk x (nC - nFix), real, row-major) of the other maps. k-space vectors
+   * then hold nFix + nSk channels. norm: every voxel of the sketched maps is scaled to the root-sum-of-squares that all
+   * the maps have there (the diagonal of the sketched normal operator then follows the full one; no longer S A exactly).
+   * nFix < 0: all channels again. Needs k-space weights shared by the channels. toDeviceOrder, fromDeviceOrder and the
+   * host-pointer interface always use all channels.
+   */
+  void setSketch(int nFix, int nSk, float const *R, bool norm) const;
   void toDeviceOrder(Cxf const *k, Cxf *dk) const;            // Host k (nC, nSamp, nTrace) -> device dk
   void fromDeviceOrder(Cxf const *dk, Cxf *k) const;          // Device dk -> host k (the invalid samples 0)
   void forwardD(Cxf const *x, Cxf *y, float s) const;         // y = s A x
   void adjointD(Cxf const *y, Cxf *x, float s, bool add) const; // x = s Aᴴ y, or x += s Aᴴ y with add
-  void normalD(Cxf const *x, Cxf *y, float s) const;          // y = s Aᴴ W A x
+  void normalD(Cxf const *x, Cxf *y, float s, Cxf const *x2 = nullptr) const; // y = s Aᴴ W A x, of x - x2 if given
   /* PDHG dual step of the data term, fused with the forward operator: u = y + σ W (A x̂ - b), then y = u / (1 + σW) (LS),
    * u / (1 + σ) (WLS) or u / max(|u|, 1) (LAD). W: the k-space weights of the setup (1 without).
    */
